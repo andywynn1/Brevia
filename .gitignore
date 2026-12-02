@@ -1,0 +1,16 @@
+# MPLAB X
+firmware/Brevia.X/build/
+firmware/Brevia.X/dist/
+firmware/Brevia.X/debug/
+firmware/Brevia.X/nbproject/private/
+*.o
+*.d
+*.elf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS
+.DS_Store
