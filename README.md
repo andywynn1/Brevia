@@ -11,7 +11,7 @@ MQ-3 sensor -> ADC -> moving average + Kalman filter -> baseline and peak -> OLE
 - `data/`   raw CSV logs, date and condition in each file name
 - `docs/`   schematic PDF, pin map, test log
 
-## Pin map (confirm against the datasheet)
+## Pin map (for now)
 
 | Function | PIC pin |
 |---|---|
