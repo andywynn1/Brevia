@@ -1,5 +1,6 @@
 #include <xc.h>
 #include "buttons.h"
+#include "buzzer.h"
 
 #define DEBOUNCE_MS 20
 
@@ -25,6 +26,13 @@ void buttons_init(void) {
     T2CONbits.TON = 1;
 }
 
+/* Called from the 1 ms interrupt, so the buzzer answers a press right away even while the main loop is busy with I2C. */
+static void update_buzzer(void) {
+    if (down[BTN_START])      buzzer_set(2000);
+    else if (down[BTN_RESET]) buzzer_set(1000);
+    else                      buzzer_set(0);
+}
+
 void __attribute__((interrupt, no_auto_psv)) _T2Interrupt(void) {
     uint8_t level[2];
     uint8_t i;
@@ -42,6 +50,7 @@ void __attribute__((interrupt, no_auto_psv)) _T2Interrupt(void) {
             counter[i] = 0;
             down[i] = !level[i];
             if (down[i]) presses[i]++;
+            update_buzzer();
         }
     }
 }

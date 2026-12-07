@@ -1,23 +1,22 @@
-/* Brevia hardware bring-up test.
- *   1. MQ-3 on AN0: OLED A shows sensor status, raw counts, millivolts, peak.
- *   2. Two OLEDs: A (0x3C) and B (0x3D) show different text.
- *   3. Buttons: OLED B shows press counts and UP/DOWN for Start (RB12) and Reset (RB13).
- *   4. Buzzer on RB14: short beep at boot, 2 kHz while Start is held, 1 kHz while Reset is held.
- * Reset also clears the peak value on OLED A.
- */
+/* Brevia display UI demo. The sensor is simulated, so the layout can be judged before the ADC code exists.
+ * Screens: warm-up countdown, ready, measuring (live bar, sweeping trace, peak), result (score, band, baseline).
+ * Status strip at the bottom is always on. Hold Start and Reset together to show the demo fault banner.
+ * Buttons: Start begins a test and confirms a result. Reset cancels during measuring and returns to ready.
+ * The previous button and buzzer test is saved as main_tft_buttons3.c.txt.
+ * Replace sim_raw() and the filter line with the real ADC and filters later. Layout, score and bands stay. */
 #include <xc.h>
+#include <stdio.h>
 #include <stdint.h>
-#include "i2c.h"
-#include "ssd1306.h"
+#include "tft.h"
 #include "buttons.h"
 #include "buzzer.h"
 
 #pragma config POSCMOD = NONE
-#pragma config I2C1SEL = PRI        /* Use SCL1/SDA1 on RB8/RB9 */
+#pragma config I2C1SEL = PRI
 #pragma config IOL1WAY = OFF
 #pragma config OSCIOFNC = ON
 #pragma config FCKSM = CSECME
-#pragma config FNOSC = FRCPLL       /* 8 MHz FRC x4 PLL = 32 MHz, FCY = 16 MHz */
+#pragma config FNOSC = FRCPLL
 #pragma config WDTPS = PS32768
 #pragma config FWPSA = PR128
 #pragma config WINDIS = ON
@@ -27,110 +26,197 @@
 #pragma config GCP = OFF
 #pragma config JTAGEN = OFF
 
-#define SENSOR_MISSING_MAX    10    /* raw below this: AO unplugged or shorted */
-#define SENSOR_SATURATED_MIN  740   /* raw above this: divider max is about 775 */
-#define REFRESH_MS            200
+/* Tunable values. */
+#define WARMUP_SECONDS   5      /* sensor warm-up countdown */
+#define REF_PEAK_COUNTS  400    /* PLACEHOLDER: peak above baseline of the reference beer swab = score 100. Set from the swab trials. */
+#define BAND_YELLOW      30     /* PLACEHOLDER: score at or above this is yellow */
+#define BAND_RED         70     /* PLACEHOLDER: score at or above this is red */
+#define SIM_BASE         120    /* simulated clean-air count */
+#define BLOW_MS          4000   /* simulated measuring time */
+#define TICK_MS          50
 
-volatile uint16_t raw;   /* watch this in the MPLAB debugger */
+/* Layout, portrait 240x320. */
+#define BANNER_H   28
+#define STRIP_Y    308
+#define BAR_Y      76
+#define BAR_INNER  236
+#define TR_Y       140
+#define TR_H       120
+#define GRAY       0x8410
 
-static void adc_init(void) {
-    AD1PCFG = 0xFFFE;    /* AN0 analog, every other pin digital (this also frees RB12-RB14) */
-    AD1CON1 = 0x00E0;    /* SSRC = 111: conversion starts automatically after sampling */
-    AD1CON2 = 0;         /* reference = AVDD/AVSS, one sample per conversion */
-    AD1CON3 = 0x1F02;    /* sample time 31 TAD, TAD = 3 Tcy */
-    AD1CHS  = 0;         /* input = AN0 */
-    AD1CSSL = 0;         /* no scanning */
-    AD1CON1bits.ADON = 1;
+enum { S_WARMUP, S_READY, S_BLOW, S_RESULT };
+
+static uint8_t  state;
+static uint8_t  fault;
+static uint16_t base, flt, raw, peak;
+static uint16_t blow_t, warm_t, run;
+static uint16_t trace_x, bar_w, last_shown;
+static const char *banner_text;
+static const uint16_t sim_peaks[3] = { SIM_BASE + 80, SIM_BASE + 250, SIM_BASE + 520 };   /* green, yellow, red demo runs */
+
+static void draw_banner(const char *text, uint16_t fg, uint16_t bg) {
+    char line[24];
+    sprintf(line, "%-19.19s", text);
+    tft_rect(0, 0, TFT_WIDTH, BANNER_H, bg);
+    tft_text(8, 6, line, 2, fg, bg);
 }
 
-static uint16_t adc_read(void) {
-    AD1CON1bits.SAMP = 1;           /* start sampling */
-    while (!AD1CON1bits.DONE);      /* wait for the conversion */
-    return ADC1BUF0;
+static void show_banner(void) {
+    if (fault) draw_banner("FAULT: NO SENSOR", TFT_WHITE, TFT_RED);
+    else       draw_banner(banner_text, TFT_WHITE, TFT_BLUE);
 }
 
-/* Builds "label" + right-aligned number in `width` columns + "tail". */
-static void num_line(char *out, const char *label, uint16_t v, uint8_t width, const char *tail) {
-    uint8_t n = 0;
-    uint8_t i;
-    while (*label) out[n++] = *label++;
-    for (i = 0; i < width; i++) out[n + i] = ' ';
-    for (i = width; i > 0; i--) {
-        out[n + i - 1] = '0' + (v % 10);
-        v /= 10;
-        if (v == 0) break;
+static uint16_t above(uint16_t v) { return v > base ? (uint16_t)(v - base) : 0; }
+
+static uint16_t score_of(uint16_t pk) {
+    uint32_t s = (uint32_t)above(pk) * 100UL / REF_PEAK_COUNTS;
+    return s > 100 ? 100 : (uint16_t)s;
+}
+
+static void draw_strip(void) {
+    char tmp[44], line[44];
+    sprintf(tmp, "RAW %u FLT %u BASE %u", raw, flt, base);
+    sprintf(line, "%-40.40s", tmp);
+    tft_text(0, STRIP_Y, line, 1, TFT_GREEN, TFT_BLACK);
+}
+
+/* Simulated sensor: flat clean air, or a breath bump during measuring. */
+static uint16_t sim_raw(void) {
+    uint16_t pk = sim_peaks[run % 3];
+    uint32_t d;
+    if (state != S_BLOW) return SIM_BASE + (warm_t & 3);
+    if (blow_t < 1500) d = (uint32_t)(pk - SIM_BASE) * blow_t / 1500UL;
+    else               d = (uint32_t)(pk - SIM_BASE) * (BLOW_MS - blow_t) / 2500UL;
+    return SIM_BASE + (uint16_t)d;
+}
+
+static void enter_state(uint8_t s) {
+    char line[24];
+    state = s;
+    tft_rect(0, BANNER_H, TFT_WIDTH, STRIP_Y - BANNER_H, TFT_BLACK);   /* clear content area only */
+    switch (s) {
+    case S_WARMUP:
+        banner_text = "WARM UP";
+        tft_text(36, 70, "SENSOR HEATING", 2, TFT_YELLOW, TFT_BLACK);
+        tft_text(78, 220, "SECONDS", 2, TFT_WHITE, TFT_BLACK);
+        warm_t = 0;
+        last_shown = 0xFFFF;
+        break;
+    case S_READY:
+        banner_text = "READY";
+        tft_text(21, 130, "PRESS START", 3, TFT_GREEN, TFT_BLACK);
+        tft_text(12, 180, "THEN BLOW STEADILY", 2, TFT_WHITE, TFT_BLACK);
+        break;
+    case S_BLOW:
+        banner_text = "MEASURING";
+        tft_rect(0, BAR_Y, TFT_WIDTH, 24, TFT_WHITE);                  /* bar outline */
+        tft_rect(2, BAR_Y + 2, BAR_INNER, 20, TFT_BLACK);
+        tft_rect(0, TR_Y + TR_H, TFT_WIDTH, 1, GRAY);                  /* trace baseline */
+        tft_text(12, 270, "RESET CANCELS THE TEST", 1, TFT_WHITE, TFT_BLACK);
+        base = flt;                                                     /* re-learn baseline from the last clean-air reading */
+        peak = flt;
+        blow_t = 0;
+        trace_x = 0;
+        bar_w = 0;
+        last_shown = 0xFFFF;
+        break;
+    case S_RESULT: {
+        uint16_t sc = score_of(peak);
+        uint16_t col = sc >= BAND_RED ? TFT_RED : (sc >= BAND_YELLOW ? TFT_YELLOW : TFT_GREEN);
+        const char *name = sc >= BAND_RED ? "HIGH" : (sc >= BAND_YELLOW ? "MEDIUM" : "LOW");
+        banner_text = "RESULT";
+        sprintf(line, "%3u", sc);
+        tft_text(30, 50, line, 10, TFT_WHITE, TFT_BLACK);
+        tft_text(36, 140, "RELATIVE LEVEL", 2, TFT_WHITE, TFT_BLACK);
+        tft_rect(0, 170, TFT_WIDTH, 50, col);
+        sprintf(line, "%s", name);
+        tft_text((uint16_t)((TFT_WIDTH - 24u * (sc >= BAND_RED ? 4 : (sc >= BAND_YELLOW ? 6 : 3))) / 2), 183, line, 4, TFT_BLACK, col);
+        sprintf(line, "BASELINE %u", base);
+        tft_text(12, 240, line, 2, TFT_CYAN, TFT_BLACK);
+        tft_text(24, 275, "PRESS ANY BUTTON", 2, TFT_WHITE, TFT_BLACK);
+        buzzer_set(1500); delay_ms(150); buzzer_set(0);
+        break; }
     }
-    n += width;
-    while (*tail) out[n++] = *tail++;
-    out[n] = 0;
+    show_banner();
 }
 
 int main(void) {
+    uint16_t last = 0, tick = 0, ps = 0, pr = 0;
+    uint8_t start_edge, reset_edge, f;
     char line[24];
-    uint16_t sum, peak = 0, mv, last_refresh, prev_reset;
-    uint8_t i, has_b;
 
-    CLKDIVbits.RCDIV = 0;           /* FCY = 16 MHz */
-    adc_init();                     /* first, so the button and buzzer pins are digital */
+    CLKDIVbits.RCDIV = 0;       /* FCY = 16 MHz */
+    AD1PCFG = 0xFFFF;           /* every pin digital */
     buttons_init();
     buzzer_init();
-    i2c_init();
+    buzzer_set(2000); delay_ms(150); buzzer_set(0);
 
-    ssd1306_init(OLED_A);
-    ssd1306_clear(OLED_A);
-    ssd1306_print(OLED_A, 0, 0, "BREVIA  OLED A");
-
-    has_b = ssd1306_present(OLED_B);
-    if (has_b) {
-        ssd1306_init(OLED_B);
-        ssd1306_clear(OLED_B);
-        ssd1306_print(OLED_B, 0, 0, "BREVIA  OLED B");
-        ssd1306_print(OLED_B, 0, 5, "HOLD START: 2KHZ");
-        ssd1306_print(OLED_B, 0, 6, "HOLD RESET: 1KHZ");
-    } else {
-        ssd1306_print(OLED_A, 0, 7, "NO OLED B AT 0X3D");
-    }
-
-    buzzer_set(2000);               /* boot beep */
-    delay_ms(150);
-    buzzer_set(0);
-
-    prev_reset = button_presses(BTN_RESET);
-    last_refresh = buttons_ms();
+    tft_init();
+    tft_fill(TFT_BLACK);
+    flt = SIM_BASE;
+    base = SIM_BASE;
+    enter_state(S_WARMUP);
 
     while (1) {
-        /* The buzzer follows the buttons on every pass. */
-        if (button_down(BTN_START))      buzzer_set(2000);
-        else if (button_down(BTN_RESET)) buzzer_set(1000);
-        else                             buzzer_set(0);
+        uint16_t t = buttons_ms();
+        if ((uint16_t)(t - last) < TICK_MS) continue;
+        last += TICK_MS;
+        tick++;
 
-        sum = 0;
-        for (i = 0; i < 8; i++) sum += adc_read();
-        raw = sum >> 3;             /* average of 8 reads */
+        start_edge = (button_presses(BTN_START) != ps);
+        reset_edge = (button_presses(BTN_RESET) != pr);
+        ps = button_presses(BTN_START);
+        pr = button_presses(BTN_RESET);
 
-        if (button_presses(BTN_RESET) != prev_reset) {
-            prev_reset = button_presses(BTN_RESET);
-            peak = 0;
-        }
-        if (raw > peak) peak = raw;
+        f = button_down(BTN_START) && button_down(BTN_RESET);          /* demo fault trigger */
+        if (f != fault) { fault = f; show_banner(); }
+        if (fault) start_edge = reset_edge = 0;
 
-        if ((uint16_t)(buttons_ms() - last_refresh) >= REFRESH_MS) {
-            last_refresh = buttons_ms();
-            mv = (uint16_t)(((uint32_t)raw * 3300UL) / 1023UL);   /* voltage at the PIC pin, after the divider */
+        raw = sim_raw();
+        flt = (uint16_t)(flt + ((int16_t)raw - (int16_t)flt) / 4);     /* stand-in for the moving average and Kalman filter */
+        if ((tick % 5) == 0) draw_strip();
 
-            if (raw < SENSOR_MISSING_MAX)         ssd1306_print(OLED_A, 0, 2, "NO SENSOR ");
-            else if (raw > SENSOR_SATURATED_MIN)  ssd1306_print(OLED_A, 0, 2, "TOO HIGH  ");
-            else                                  ssd1306_print(OLED_A, 0, 2, "SENSOR OK ");
-            num_line(line, "RAW:", raw, 5, "");      ssd1306_print(OLED_A, 0, 3, line);
-            num_line(line, "AN0 MV:", mv, 5, "");    ssd1306_print(OLED_A, 0, 4, line);
-            num_line(line, "PEAK:", peak, 5, "");    ssd1306_print(OLED_A, 0, 5, line);
-
-            if (has_b) {
-                num_line(line, "START:", button_presses(BTN_START), 4, button_down(BTN_START) ? " DOWN" : " UP  ");
-                ssd1306_print(OLED_B, 0, 2, line);
-                num_line(line, "RESET:", button_presses(BTN_RESET), 4, button_down(BTN_RESET) ? " DOWN" : " UP  ");
-                ssd1306_print(OLED_B, 0, 3, line);
+        switch (state) {
+        case S_WARMUP: {
+            uint16_t left;
+            warm_t += TICK_MS;
+            left = (warm_t >= WARMUP_SECONDS * 1000u) ? 0 : (uint16_t)(WARMUP_SECONDS - warm_t / 1000u);
+            if (left != last_shown) {
+                last_shown = left;
+                sprintf(line, "%2u", left);
+                tft_text(60, 120, line, 10, TFT_WHITE, TFT_BLACK);
             }
+            if (warm_t >= WARMUP_SECONDS * 1000u) enter_state(S_READY);
+            break; }
+        case S_READY:
+            if (start_edge) enter_state(S_BLOW);
+            break;
+        case S_BLOW: {
+            uint16_t a = above(flt), sc, h, w;
+            blow_t += TICK_MS;
+            if (flt > peak) peak = flt;
+            sc = score_of(peak);
+            if (sc != last_shown) {
+                last_shown = sc;
+                sprintf(line, "PEAK %-3u", sc);
+                tft_text(48, 40, line, 3, TFT_WHITE, TFT_BLACK);
+            }
+            w = (uint16_t)(((uint32_t)a * BAR_INNER) / REF_PEAK_COUNTS);
+            if (w > BAR_INNER) w = BAR_INNER;
+            if (w > bar_w)      tft_rect(2 + bar_w, BAR_Y + 2, w - bar_w, 20, TFT_GREEN);
+            else if (w < bar_w) tft_rect(2 + w, BAR_Y + 2, bar_w - w, 20, TFT_BLACK);
+            bar_w = w;
+            h = (uint16_t)(((uint32_t)a * (TR_H - 2)) / REF_PEAK_COUNTS);
+            if (h > TR_H - 2) h = TR_H - 2;
+            tft_rect(trace_x, TR_Y, 3, TR_H, TFT_BLACK);               /* wipe a gap ahead of the sweep */
+            tft_rect(trace_x, TR_Y + TR_H - 2 - h, 1, 2, TFT_CYAN);
+            if (++trace_x >= TFT_WIDTH) trace_x = 0;
+            if (reset_edge) enter_state(S_READY);
+            else if (blow_t >= BLOW_MS) { run++; enter_state(S_RESULT); }
+            break; }
+        case S_RESULT:
+            if (start_edge || reset_edge) enter_state(S_READY);
+            break;
         }
     }
     return 0;
