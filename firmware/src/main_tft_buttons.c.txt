@@ -1,0 +1,73 @@
+/* Brevia test: ILI9341 text plus buttons driving the buzzer.
+ *   Start button (RB12, pin 23): buzzer 2 kHz while held
+ *   Reset button (RB13, pin 24): buzzer 1 kHz while held
+ *   Buzzer on RB14 (pin 25). TFT wiring is in tft.h. UART pins RB6/RB7 are not used here.
+ * The buttons and the buzzer run from the Timer2 and Timer1 interrupts in buttons.c and buzzer.c.
+ * The screen shows the raw pin levels as well as the debounced state, so a wiring fault and a
+ * firmware fault look different. */
+#include <xc.h>
+#include <stdio.h>
+#include <stdint.h>
+#include "tft.h"
+#include "buttons.h"
+#include "buzzer.h"
+
+#pragma config POSCMOD = NONE
+#pragma config I2C1SEL = PRI
+#pragma config IOL1WAY = OFF
+#pragma config OSCIOFNC = ON
+#pragma config FCKSM = CSECME
+#pragma config FNOSC = FRCPLL
+#pragma config WDTPS = PS32768
+#pragma config FWPSA = PR128
+#pragma config WINDIS = ON
+#pragma config FWDTEN = OFF
+#pragma config ICS = PGx1
+#pragma config GWRP = OFF
+#pragma config GCP = OFF
+#pragma config JTAGEN = OFF
+
+/* Draws one 20-character row at scale 2 (12 px per character, 240 px wide). Short text is padded with spaces. */
+static void row(uint16_t y, uint16_t fg, const char *fmt, unsigned a, const char *b) {
+    char tmp[32];
+    char line[24];
+    sprintf(tmp, fmt, a, b);
+    sprintf(line, "%-20.20s", tmp);
+    tft_text(0, y, line, 2, fg, TFT_BLACK);
+}
+
+int main(void) {
+    uint16_t last = 0;
+    uint16_t secs = 0;
+    uint16_t t;
+
+    CLKDIVbits.RCDIV = 0;       /* FCY = 16 MHz */
+    AD1PCFG = 0xFFFF;           /* every pin digital (frees RB12 to RB14) */
+
+    buttons_init();             /* RB12, RB13 inputs with pull-ups, Timer2 1 ms tick */
+    buzzer_init();              /* RB14 output, Timer1 */
+
+    tft_init();
+    tft_fill(TFT_BLACK);
+    tft_text(10, 8, "BREVIA", 4, TFT_WHITE, TFT_BLACK);
+    tft_text(0, 52, "TFT OK. PRESS BUTTONS", 1, TFT_GREEN, TFT_BLACK);
+
+    buzzer_set(2000);           /* boot beep */
+    delay_ms(150);
+    buzzer_set(0);
+
+    while (1) {
+        t = buttons_ms();
+        if ((uint16_t)(t - last) >= 100) {
+            last += 100;
+            if (++secs >= 10) secs = 0;     /* counts 0 to 9 about once a second, shows the loop is alive */
+
+            row(80,  TFT_YELLOW, "START %5u %s", button_presses(BTN_START), button_down(BTN_START) ? "DOWN" : "UP");
+            row(110, TFT_YELLOW, "RESET %5u %s", button_presses(BTN_RESET), button_down(BTN_RESET) ? "DOWN" : "UP");
+            row(150, TFT_CYAN,   "PIN RB12 %u RB13 %s", PORTBbits.RB12, PORTBbits.RB13 ? "1" : "0");
+            row(180, TFT_WHITE,  "BUZZER %u %s", button_down(BTN_START) ? 2000u : (button_down(BTN_RESET) ? 1000u : 0u), "HZ");
+            row(210, TFT_GREEN,  "ALIVE %u %s", secs, "");
+        }
+    }
+    return 0;
+}

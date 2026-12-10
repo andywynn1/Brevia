@@ -1,0 +1,39 @@
+/* Minimal TFT test (ILI9341, SPI1). Wiring is in tft.h.
+ * RB14 (pin 25) is driven high first, so a meter on pin 25 reads 3.3 V while this code runs.
+ * The full OLED bring-up test is saved as main_full_bringup.c.txt. */
+#include <xc.h>
+#include "tft.h"
+
+#pragma config POSCMOD = NONE
+#pragma config I2C1SEL = PRI
+#pragma config IOL1WAY = OFF
+#pragma config OSCIOFNC = ON
+#pragma config FCKSM = CSECME
+#pragma config FNOSC = FRCPLL
+#pragma config WDTPS = PS32768
+#pragma config FWPSA = PR128
+#pragma config WINDIS = ON
+#pragma config FWDTEN = OFF
+#pragma config ICS = PGx1
+#pragma config GWRP = OFF
+#pragma config GCP = OFF
+#pragma config JTAGEN = OFF
+
+int main(void) {
+    CLKDIVbits.RCDIV = 0;       /* FCY = 16 MHz */
+    AD1PCFG = 0xFFFF;           /* every pin digital */
+    TRISBbits.TRISB14 = 0;
+    LATBbits.LATB14 = 1;        /* "code is running" marker */
+
+    tft_init();
+    tft_fill(TFT_BLACK);
+    tft_text(10, 10, "BREVIA", 5, TFT_WHITE, TFT_BLACK);
+    tft_text(10, 70, "TFT TEST OK", 2, TFT_GREEN, TFT_BLACK);
+    tft_text(10, 100, "DISPLAY 1", 2, TFT_CYAN, TFT_BLACK);
+    tft_rect(10, 140, 60, 40, TFT_RED);
+    tft_rect(80, 140, 60, 40, TFT_GREEN);
+    tft_rect(150, 140, 60, 40, TFT_BLUE);
+
+    while (1);
+    return 0;
+}

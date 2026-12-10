@@ -18,7 +18,8 @@ void buzzer_set(uint16_t hz) {
     T1CONbits.TON = 0;
     LATBbits.LATB14 = 0;
     if (hz) {
-        /* The ISR toggles the pin, so it must fire at 2x the tone frequency. */
+        /* The ISR toggles the pin, so it must fire at 2x the tone frequency: FCY / (2 x hz) = 8 MHz / hz.
+         * (Dec 9 fix: this used to be 16 MHz / hz, which played every tone at half the requested pitch.) */
         PR1 = (uint16_t)(8000000UL / hz) - 1;
         TMR1 = 0;
         T1CONbits.TON = 1;

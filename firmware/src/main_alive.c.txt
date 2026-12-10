@@ -1,0 +1,31 @@
+/* Chip alive test. No interrupts, no display, no libraries.
+ * RB14 (pin 25) toggles about once a second. A meter on pin 25 swings between 0 V and 3.3 V,
+ * and a passive buzzer on that pin clicks. The TFT and button test is saved as main_tft_buttons.c.txt. */
+#include <xc.h>
+
+#pragma config POSCMOD = NONE
+#pragma config I2C1SEL = PRI
+#pragma config IOL1WAY = OFF
+#pragma config OSCIOFNC = ON
+#pragma config FCKSM = CSECME
+#pragma config FNOSC = FRCPLL
+#pragma config WDTPS = PS32768
+#pragma config FWPSA = PR128
+#pragma config WINDIS = ON
+#pragma config FWDTEN = OFF
+#pragma config ICS = PGx1
+#pragma config GWRP = OFF
+#pragma config GCP = OFF
+#pragma config JTAGEN = OFF
+
+int main(void) {
+    volatile unsigned long d;
+    CLKDIVbits.RCDIV = 0;
+    AD1PCFG = 0xFFFF;           /* every pin digital */
+    TRISBbits.TRISB14 = 0;
+    while (1) {
+        LATBbits.LATB14 ^= 1;
+        for (d = 0; d < 400000UL; d++);
+    }
+    return 0;
+}

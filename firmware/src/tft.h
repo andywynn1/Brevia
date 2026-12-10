@@ -4,14 +4,14 @@
 
 /* ILI9341 240x320 SPI display, portrait.
  * Wiring (module pin -> PIC pin), module header read right to left:
- *   VCC   -> 3.3 V
+ *   VCC   -> 5 V (module regulator)
  *   GND   -> GND
- *   CS    -> RB15 (pin 26)
- *   RESET -> RB11 (pin 22)
- *   DC    -> RB10 (pin 21)
+ *   CS    -> RB4  (pin 11)
+ *   RESET -> RA4  (pin 12)
+ *   DC    -> RB5  (pin 14)
  *   SDI   -> RB3  (pin 7)   MOSI
  *   SCK   -> RB2  (pin 6)
- *   LED   -> 3.3 V          backlight
+ *   LED   -> 5 V            backlight
  *   SDO (MISO) and the T_* touch pins stay unconnected.
  * RB6 and RB7 are left free for the CP2102 UART. */
 #define TFT_WIDTH   240

@@ -1,0 +1,49 @@
+/* TFT wiring check. Drives the five display signals one at a time, about 2 seconds each, then a pause, forever.
+ * Put the DMM on the matching pin of the DISPLAY module (against GND) and watch it rise to 3.3 V on its turn:
+ *   step 1: RB8  (pin 17) -> module SCK
+ *   step 2: RB9  (pin 18) -> module SDI (MOSI)
+ *   step 3: RB10 (pin 21) -> module CS
+ *   step 4: RB11 (pin 22) -> module DC (RS)
+ *   step 5: RB5  (pin 14) -> module RESET
+ * The previous staged test is saved as main_stage_test.c.txt. */
+#include <xc.h>
+
+#pragma config POSCMOD = NONE
+#pragma config I2C1SEL = PRI
+#pragma config IOL1WAY = OFF
+#pragma config OSCIOFNC = ON
+#pragma config FCKSM = CSECME
+#pragma config FNOSC = FRCPLL
+#pragma config WDTPS = PS32768
+#pragma config FWPSA = PR128
+#pragma config WINDIS = ON
+#pragma config FWDTEN = OFF
+#pragma config ICS = PGx1
+#pragma config GWRP = OFF
+#pragma config GCP = OFF
+#pragma config JTAGEN = OFF
+
+static void wait(void) {
+    volatile unsigned long d;
+    for (d = 0; d < 4000000UL; d++);
+}
+
+static void all_low(void) {
+    LATBbits.LATB8 = 0; LATBbits.LATB9 = 0; LATBbits.LATB10 = 0; LATBbits.LATB11 = 0; LATBbits.LATB5 = 0;
+}
+
+int main(void) {
+    CLKDIVbits.RCDIV = 0;
+    AD1PCFG = 0xFFFF;
+    TRISBbits.TRISB8 = 0; TRISBbits.TRISB9 = 0; TRISBbits.TRISB10 = 0; TRISBbits.TRISB11 = 0; TRISBbits.TRISB5 = 0;
+    all_low();
+    while (1) {
+        LATBbits.LATB8 = 1;  wait(); all_low();   /* step 1: SCK   */
+        LATBbits.LATB9 = 1;  wait(); all_low();   /* step 2: SDI   */
+        LATBbits.LATB10 = 1; wait(); all_low();   /* step 3: CS    */
+        LATBbits.LATB11 = 1; wait(); all_low();   /* step 4: DC    */
+        LATBbits.LATB5 = 1;  wait(); all_low();   /* step 5: RESET */
+        wait();                                   /* pause, all low */
+    }
+    return 0;
+}

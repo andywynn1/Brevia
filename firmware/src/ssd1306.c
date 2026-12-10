@@ -21,69 +21,101 @@ static const uint8_t font[][5] = {
     {0x63,0x14,0x08,0x14,0x63}, {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}
 };
 
-void ssd1306_cmd(uint8_t addr, uint8_t cmd) {
-    i2c_start();
-    i2c_write(addr);
-    i2c_write(0x00);       /* control byte: command */
-    i2c_write(cmd);
-    i2c_stop();
+/* Display setup. Index 0 is "display off"; a refresh skips it so the screen does not blink. */
+static const uint8_t init_seq[] = {
+    0xAE,
+    0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+    0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
+    0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF
+};
+
+/* One transaction: address, control byte 0x00, then n command bytes. Stops at the first NACK. */
+static uint8_t send_cmds(uint8_t addr, const uint8_t *c, uint8_t n) {
+    uint8_t i;
+    uint8_t err = 0;
+    i2c_start(addr);
+    if (i2c_write(addr, OLED_I2C_ADDR) || i2c_write(addr, 0x00)) err = 1;
+    for (i = 0; i < n && !err; i++) {
+        if (i2c_write(addr, c[i])) err = 1;
+    }
+    i2c_stop(addr);
+    if (err) i2c_errors++;
+    return err;
+}
+
+/* Horizontal addressing mode and the write window, re-sent before every draw so a corrupted mode heals itself. */
+static void set_window(uint8_t addr, uint8_t col, uint8_t page_start, uint8_t page_end) {
+    uint8_t c[8];
+    c[0] = 0x20; c[1] = 0x00;
+    c[2] = 0x21; c[3] = col;        c[4] = 127;
+    c[5] = 0x22; c[6] = page_start; c[7] = page_end;
+    send_cmds(addr, c, 8);
 }
 
 void ssd1306_init(uint8_t addr) {
-    static const uint8_t seq[] = {
-        0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
-        0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
-        0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF
-    };
-    uint8_t i;
     for (volatile uint32_t d = 0; d < 400000UL; d++);   /* power-up wait */
-    for (i = 0; i < sizeof(seq); i++) {
-        ssd1306_cmd(addr, seq[i]);
-    }
+    send_cmds(addr, init_seq, sizeof(init_seq));
 }
 
-/* Set the write window to start at (col, page) and run to the bottom right. */
-static void ssd1306_window(uint8_t addr, uint8_t col, uint8_t page) {
-    ssd1306_cmd(addr, 0x21); ssd1306_cmd(addr, col);  ssd1306_cmd(addr, 127);
-    ssd1306_cmd(addr, 0x22); ssd1306_cmd(addr, page); ssd1306_cmd(addr, 7);
+void ssd1306_refresh(uint8_t addr) {
+    send_cmds(addr, init_seq + 1, sizeof(init_seq) - 1);
 }
 
 void ssd1306_clear(uint8_t addr) {
     uint16_t i;
-    ssd1306_window(addr, 0, 0);
-    i2c_start();
-    i2c_write(addr);
-    i2c_write(0x40);       /* control byte: pixel data follows */
-    for (i = 0; i < 1024; i++) {
-        i2c_write(0x00);
+    uint8_t err = 0;
+    set_window(addr, 0, 0, 7);
+    i2c_start(addr);
+    if (i2c_write(addr, OLED_I2C_ADDR) || i2c_write(addr, 0x40)) err = 1;   /* 0x40: pixel data follows */
+    for (i = 0; i < 1024 && !err; i++) {
+        err = i2c_write(addr, 0x00);
     }
-    i2c_stop();
+    i2c_stop(addr);
+    if (err) i2c_errors++;
 }
 
-void ssd1306_print(uint8_t addr, uint8_t col, uint8_t page, const char *s) {
+static void draw(uint8_t addr, uint8_t col, uint8_t page, const char *s, uint8_t pad) {
+    uint16_t x = col;
     uint8_t i;
+    uint8_t err = 0;
     char c;
-    ssd1306_window(addr, col, page);
-    i2c_start();
-    i2c_write(addr);
-    i2c_write(0x40);
-    while (*s) {
+
+    set_window(addr, col, page, page);   /* one page only, so a long string cannot spill onto the next row */
+    i2c_start(addr);
+    if (i2c_write(addr, OLED_I2C_ADDR) || i2c_write(addr, 0x40)) err = 1;
+    while (*s && (x + 6) <= 128 && !err) {
         c = *s++;
         if (c >= 'a' && c <= 'z') c -= 32;           /* lower case to upper case */
         if (c < 0x20 || c > 0x5A) c = 0x20;          /* anything else is a space */
-        for (i = 0; i < 5; i++) {
-            i2c_write(font[c - 0x20][i]);
+        for (i = 0; i < 5 && !err; i++) {
+            err = i2c_write(addr, font[c - 0x20][i]);
         }
-        i2c_write(0x00);                             /* 1 blank column between characters */
+        if (!err) err = i2c_write(addr, 0x00);             /* 1 blank column between characters */
+        x += 6;
     }
-    i2c_stop();
+    if (pad) {
+        while (x < 128 && !err) {                    /* blank the rest of the row */
+            err = i2c_write(addr, 0x00);
+            x++;
+        }
+    }
+    i2c_stop(addr);
+    if (err) i2c_errors++;
+}
+
+void ssd1306_print(uint8_t addr, uint8_t col, uint8_t page, const char *s) {
+    draw(addr, col, page, s, 0);
+}
+
+void ssd1306_line(uint8_t addr, uint8_t page, const char *s) {
+    draw(addr, 0, page, s, 1);
 }
 
 /* Returns 1 if a display acknowledges at this address, 0 if nothing answers. */
 uint8_t ssd1306_present(uint8_t addr) {
-    uint8_t ack;
-    i2c_start();
-    ack = i2c_write(addr);   /* ACKSTAT = 0 means a device answered */
-    i2c_stop();
-    return (ack == 0);
+    uint8_t nack;
+    i2c_start(addr);
+    nack = i2c_write(addr, OLED_I2C_ADDR);   /* ACKSTAT = 0 means a device answered */
+    i2c_stop(addr);
+    return (nack == 0);
 }

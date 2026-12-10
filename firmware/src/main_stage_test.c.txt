@@ -1,0 +1,85 @@
+/* Staged bring-up test. Sounds come from software toggling of RB14, not from interrupts,
+ * so each beep proves the code reached that line.
+ *   beep x1          chip runs and the buzzer is wired
+ *   beep x2 / x5     Timer2 interrupt works (x2) or does not (x5)
+ *   steady 2 kHz     Timer1 interrupt tone works (about half a second)
+ *   beep x3          TFT init and drawing finished
+ * After that, holding Start (RB12) or Reset (RB13) makes a software tone, with no interrupts involved. */
+#include <xc.h>
+#include "tft.h"
+#include "buttons.h"
+#include "buzzer.h"
+
+#pragma config POSCMOD = NONE
+#pragma config I2C1SEL = PRI
+#pragma config IOL1WAY = OFF
+#pragma config OSCIOFNC = ON
+#pragma config FCKSM = CSECME
+#pragma config FNOSC = FRCPLL
+#pragma config WDTPS = PS32768
+#pragma config FWPSA = PR128
+#pragma config WINDIS = ON
+#pragma config FWDTEN = OFF
+#pragma config ICS = PGx1
+#pragma config GWRP = OFF
+#pragma config GCP = OFF
+#pragma config JTAGEN = OFF
+
+static void soft_tone(unsigned cycles, unsigned dly) {
+    volatile unsigned d;
+    unsigned i;
+    for (i = 0; i < cycles; i++) {
+        LATBbits.LATB14 ^= 1;
+        for (d = 0; d < dly; d++);
+    }
+    LATBbits.LATB14 = 0;
+}
+
+static void pause(void) {
+    volatile unsigned long d;
+    for (d = 0; d < 300000UL; d++);
+}
+
+static void beep(unsigned n) {
+    unsigned k;
+    for (k = 0; k < n; k++) {
+        soft_tone(1000, 700);     /* about 2 kHz for a quarter second */
+        pause();
+    }
+    pause(); pause();
+}
+
+int main(void) {
+    volatile unsigned long w;
+    unsigned long t;
+
+    CLKDIVbits.RCDIV = 0;
+    AD1PCFG = 0xFFFF;
+    TRISBbits.TRISB14 = 0;
+    LATBbits.LATB14 = 0;
+
+    beep(1);                                    /* stage 1: code runs, buzzer works */
+
+    buttons_init();                             /* starts the Timer2 tick */
+    t = 3000000UL;
+    while (buttons_ms() < 5 && --t);
+    beep(t ? 2 : 5);                            /* stage 2: Timer2 interrupt */
+
+    buzzer_init();
+    buzzer_set(2000);                           /* stage 3: tone from the Timer1 interrupt */
+    for (w = 0; w < 1500000UL; w++);
+    buzzer_set(0);
+    pause(); pause();
+
+    tft_init();                                 /* stage 4: display */
+    tft_fill(TFT_BLACK);
+    tft_text(10, 8, "BREVIA", 4, TFT_WHITE, TFT_BLACK);
+    tft_text(0, 52, "STAGE TEST OK", 2, TFT_GREEN, TFT_BLACK);
+    beep(3);
+
+    while (1) {                                 /* stage 5: buttons, read directly */
+        if (!PORTBbits.RB12)      soft_tone(100, 700);     /* about 2 kHz */
+        else if (!PORTBbits.RB13) soft_tone(100, 1400);    /* about 1 kHz */
+    }
+    return 0;
+}

@@ -1,0 +1,12 @@
+trial,clock_time,sample,known_bac_eq,known_mgl,jar_temp_c,blower,base,peak,rise,ratio_screen,recovery_s,ref_breathalyzer_bac,notes
+,,water_bottle,0,0,,,,,,,,,
+,,water_bottle,0,0,,,,,,,,,
+,,water_bottle,0,0,,,,,,,,,
+,,vodka_bottle,0.126,0.600,,,,,,,,,
+,,vodka_bottle,0.126,0.600,,,,,,,,,
+,,vodka_bottle,0.126,0.600,,,,,,,,,
+,,vodka_bottle,0.126,0.600,,,,,,,,,
+,,vodka_bottle,0.126,0.600,,,,,,,,,
+,,sober_breath,,,,person1,,,,,,,
+,,sober_breath,,,,person2,,,,,,,
+,,sober_breath,,,,person3,,,,,,,

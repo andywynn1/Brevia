@@ -9,9 +9,10 @@
 
 #define DELAY_MS(ms) __delay32((unsigned long)(ms) * 16000UL)
 
-#define TFT_CS   LATBbits.LATB15
-#define TFT_DC   LATBbits.LATB10
-#define TFT_RST  LATBbits.LATB11
+/* Dec 9 rewire: all display pins on the left side of the PIC (pins 6, 7, 11, 12, 14). Old version: tft_rightpins.c.txt */
+#define TFT_CS   LATBbits.LATB4     /* pin 11 */
+#define TFT_DC   LATBbits.LATB5     /* pin 14 */
+#define TFT_RST  LATAbits.LATA4     /* pin 12 */
 #define TFT_SDI  LATBbits.LATB3
 #define TFT_SCK  LATBbits.LATB2
 
@@ -88,9 +89,9 @@ static void px(uint16_t color) {
 }
 
 void tft_init(void) {
-    TRISBbits.TRISB15 = 0;   /* CS */
-    TRISBbits.TRISB10 = 0;   /* DC */
-    TRISBbits.TRISB11 = 0;   /* RESET */
+    TRISBbits.TRISB4 = 0;    /* CS, pin 11 */
+    TRISBbits.TRISB5 = 0;    /* DC, pin 14 */
+    TRISAbits.TRISA4 = 0;    /* RESET, pin 12 */
     TRISBbits.TRISB3 = 0;    /* SDI (MOSI) */
     TRISBbits.TRISB2 = 0;    /* SCK */
     TFT_CS = 1;

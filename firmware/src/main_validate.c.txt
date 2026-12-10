@@ -1,0 +1,285 @@
+/* Brevia firmware, VALIDATION build. Collects calibration data; it does not give a verdict.
+ *
+ * Flow:
+ *   WARM UP   live stats (uptime, FLT, change over the last 10 s). Ends on its own once the reading is steady.
+ *   READY     "READY FOR TEST n" marker and a double beep. Reset changes the sample label (WATER, VODKA, BREATH, OTHER).
+ *             Start begins a test.
+ *   COUNTDOWN "SQUEEZE IN 3 2 1". The 3 s are averaged into the baseline for this test.
+ *   RECORD    beep, "SQUEEZE NOW". Records a fixed window (RECORD_MS) so every test is the same length.
+ *   RESULT    every stat for the calculation stays on screen. It keeps watching until FLT is back within
+ *             CLEAR_COUNTS of the baseline for CLEAR_HOLD_MS, shows the recovery time, then the banner turns
+ *             green (READY: TEST n+1) with a double beep. The stats stay up until the next Start.
+ *             Reset skips the wait (recovery is logged as 0).
+ *
+ * UART (115200, pin 15) logs everything; run calibration/serial_log.py. Lines:
+ *   D,ms,state,raw,flt,base,ratio_x1000                      every 100 ms
+ *   R,trial,label,base,peak,rise,ratio_x1000,t_peak_ms,dip,bac_x1000,base_drift
+ *   C,trial,recovery_ms                                      when the sensor has cleared
+ * The demo build is saved as main_demo.c.txt; the build before Dec 9 as main_pre_bac.c.txt.
+ * sampler.c, signal.c, uart_log.c and breath.c must be in the MPLAB project. */
+#include <xc.h>
+#include <stdio.h>
+#include <stdint.h>
+#include "tft.h"
+#include "buttons.h"
+#include "buzzer.h"
+#include "sampler.h"
+#include "signal.h"
+#include "uart_log.h"
+#include "breath.h"
+
+#pragma config POSCMOD = NONE
+#pragma config I2C1SEL = PRI
+#pragma config IOL1WAY = OFF
+#pragma config OSCIOFNC = ON
+#pragma config FCKSM = CSECME
+#pragma config FNOSC = FRCPLL
+#pragma config WDTPS = PS32768
+#pragma config FWPSA = PR128
+#pragma config WINDIS = ON
+#pragma config FWDTEN = OFF
+#pragma config ICS = PGx1
+#pragma config GWRP = OFF
+#pragma config GCP = OFF
+#pragma config JTAGEN = OFF
+
+#define WARMUP_MIN_S     60     /* shortest warm-up */
+#define STABLE_WIN       200    /* stability window in ticks (200 x 50 ms = 10 s) */
+#define STABLE_COUNTS    4      /* warm-up ends when FLT moves no more than this across one window */
+#define RECORD_MS        20000  /* fixed recording window after the squeeze beep */
+#define CLEAR_COUNTS     8      /* recovered when FLT is within this of the test's baseline ... */
+#define CLEAR_HOLD_MS    3000   /* ... for this long */
+#define CLEAR_MAX_S      600    /* give up waiting after 10 minutes */
+#define TICK_MS          50
+#define BANNER_H         28
+#define STRIP_Y          296
+
+enum { S_WARMUP, S_READY, S_RECORD, S_RESULT };
+static const char *labels[] = { "WATER", "VODKA", "BREATH", "OTHER" };
+
+static uint8_t  state, label;
+static uint16_t base, prev_base, flt, raw, peak, dip_min, t_peak;
+static uint16_t rec_t, warm_ticks, win_n, win_min, win_max, trial, last_shown;
+static uint32_t clear_t, clear_ok_t;
+static uint8_t  cleared;
+static char line[28], logbuf[80];
+
+#define BEEP_HZ 2700   /* near the resonance of most small passive piezos: loudest tone. Try 2300 to 4000 if yours is quiet */
+static void beep(uint16_t hz, uint16_t ms) { buzzer_set(hz); delay_ms(ms); buzzer_set(0); }
+
+static void draw_banner(const char *text, uint16_t bg) {
+    sprintf(line, "%-19.19s", text);
+    tft_rect(0, 0, TFT_WIDTH, BANNER_H, bg);
+    tft_text(8, 6, line, 2, TFT_WHITE, bg);
+}
+
+static void clear_body(void) { tft_rect(0, BANNER_H, TFT_WIDTH, STRIP_Y - BANNER_H, TFT_BLACK); }
+
+/* One stats line in the body, scale 2: 20 characters, row r at y = 40 + 22 r. */
+static void stat(uint8_t r, const char *s, uint16_t color) {
+    char pad[24];
+    sprintf(pad, "%-19.19s", s);
+    tft_text(6, (uint16_t)(40 + 22 * r), pad, 2, color, TFT_BLACK);
+}
+
+static void draw_strip(uint32_t uptime_s) {
+    char tmp[44];
+    sprintf(tmp, "UP %lus RAW %u FLT %u BASE %u          ", uptime_s, raw, flt, base);
+    tmp[40] = 0;
+    tft_text(0, STRIP_Y + 6, tmp, 1, TFT_GREEN, TFT_BLACK);
+}
+
+/* keep = 1 after a test: the result stats stay on screen and only the marker lines change. */
+static void show_next_label(void) {
+    sprintf(line, "NEXT: %s", labels[label]);
+    stat(10, line, TFT_YELLOW);
+}
+
+static void enter_ready(uint8_t keep) {
+    state = S_READY;
+    if (!keep) {
+        clear_body();
+        stat(4, "RESET = CHANGE SAMPLE", TFT_WHITE);
+        stat(5, "START = BEGIN TEST", TFT_WHITE);
+    }
+    sprintf(line, "READY: TEST %u", trial + 1);
+    draw_banner(line, 0x03E0);                                       /* dark green */
+    show_next_label();
+    beep(BEEP_HZ, 250); delay_ms(120); beep(BEEP_HZ, 250);   /* ready marker */
+}
+
+static void run_countdown_and_start(void) {
+    uint32_t sum = 0;
+    uint8_t sec, i;
+    clear_body();
+    draw_banner("GET READY", TFT_BLUE);
+    sprintf(line, "TEST %u  %s", trial + 1, labels[label]);
+    stat(0, line, TFT_WHITE);
+    stat(1, "SQUEEZE IN", TFT_YELLOW);
+    for (sec = 3; sec > 0; sec--) {                                  /* average clean air into the baseline */
+        sprintf(line, "%u", sec);
+        tft_text(90, 120, line, 10, TFT_WHITE, TFT_BLACK);
+        for (i = 0; i < 10; i++) {
+            if (i == 0) buzzer_set(BEEP_HZ);                          /* short tick on each count, same total time */
+            delay_ms(100);
+            if (i == 0) buzzer_set(0);
+            sum += sampler_filtered();
+        }
+    }
+    prev_base = base;
+    base = (uint16_t)(sum / 30);
+    signal_init(base);
+    trial++;
+    peak = 0; dip_min = 0xFFFF; t_peak = 0; rec_t = 0;
+    clear_body();
+    draw_banner("SQUEEZE NOW", TFT_RED);
+    sprintf(line, "TEST %u  %s", trial, labels[label]);
+    stat(0, line, TFT_WHITE);
+    sprintf(logbuf, "B,%u,%s,%u\r\n", trial, labels[label], base);
+    uart_log_str(logbuf);
+    beep(BEEP_HZ, 400);                                              /* squeeze now */
+    last_shown = 0xFFFF;
+    state = S_RECORD;
+}
+
+static void show_result(void) {
+    uint16_t rise  = signal_above(peak, base);
+    uint16_t ratio = breath_ratio_x1000(peak, base);
+    uint16_t bac   = breath_bac_x1000(breath_mgl_x1000(ratio));
+    uint16_t dip   = dip_min < base ? (uint16_t)(base - dip_min) : 0;
+    int16_t  drift = (int16_t)base - (int16_t)prev_base;
+    state = S_RESULT;
+    clear_body();
+    sprintf(line, "TEST %u DONE", trial);
+    draw_banner(line, TFT_BLUE);
+    sprintf(line, "SAMPLE %s", labels[label]);            stat(0, line, TFT_YELLOW);
+    sprintf(line, "BASE   %u", base);                     stat(1, line, TFT_WHITE);
+    sprintf(line, "PEAK   %u%s", peak, peak >= 1000 ? " MAX" : ""); stat(2, line, TFT_WHITE);
+    sprintf(line, "RISE   %u", rise);                     stat(3, line, TFT_CYAN);
+    sprintf(line, "RATIO  %u.%03u", ratio / 1000, ratio % 1000); stat(4, line, TFT_CYAN);
+    sprintf(line, "T PEAK %u.%u S", t_peak / 1000, (t_peak % 1000) / 100); stat(5, line, TFT_WHITE);
+    sprintf(line, "DIP    %u", dip);                      stat(6, line, TFT_WHITE);
+    sprintf(line, "DRIFT  %d", drift);                    stat(7, line, TFT_WHITE);
+    if (breath_calibrated()) sprintf(line, "EST BAC %u.%03u", bac / 1000, bac % 1000);
+    else                     sprintf(line, "EST BAC -- (NO CAL)");
+    stat(8, line, TFT_WHITE);
+    stat(9, "CLEARING...", TFT_YELLOW);
+    sprintf(logbuf, "R,%u,%s,%u,%u,%u,%u,%u,%u,%u,%d\r\n", trial, labels[label], base, peak, rise, ratio, t_peak, dip, bac, drift);
+    uart_log_str(logbuf);
+    beep(BEEP_HZ, 150); delay_ms(100); beep(BEEP_HZ, 150); delay_ms(100); beep(BEEP_HZ, 150);   /* test done */
+    clear_t = 0; clear_ok_t = 0; cleared = 0;
+}
+
+int main(void) {
+    uint32_t tick = 0;
+    uint16_t last = 0, ps = 0, pr = 0;
+    uint8_t start_edge, reset_edge;
+
+    CLKDIVbits.RCDIV = 0;       /* FCY = 16 MHz */
+    sampler_init();
+    buttons_init();
+    buzzer_init();
+    uart_log_init();
+    uart_log_str("\r\n# BREVIA VALIDATION. D,ms,state,raw,flt,base,ratio_x1000 / B,trial,label,base / "
+                 "R,trial,label,base,peak,rise,ratio_x1000,t_peak_ms,dip,bac_x1000,base_drift / C,trial,recovery_ms\r\n");
+    beep(BEEP_HZ, 300);
+
+    flt = sampler_filtered();
+    base = prev_base = flt;
+    signal_init(flt);
+    tft_init();
+    tft_fill(TFT_BLACK);
+    draw_banner("WARM UP", TFT_BLUE);
+    stat(8, "START SKIPS THE WAIT", TFT_WHITE);
+    state = S_WARMUP;
+    win_n = 0; win_min = 0xFFFF; win_max = 0; warm_ticks = 0;
+
+    while (1) {
+        uint16_t t = buttons_ms();
+        if ((uint16_t)(t - last) < TICK_MS) continue;
+        last += TICK_MS;
+        tick++;
+
+        start_edge = (button_presses(BTN_START) != ps);
+        reset_edge = (button_presses(BTN_RESET) != pr);
+        ps = button_presses(BTN_START);
+        pr = button_presses(BTN_RESET);
+        raw = sampler_raw();
+        flt = sampler_filtered();
+
+        if ((tick % 5) == 0) draw_strip(tick / 20);
+        if ((tick % 2) == 0) {
+            sprintf(logbuf, "D,%lu,%u,%u,%u,%u,%u\r\n", tick * TICK_MS, state, raw, flt, base, breath_ratio_x1000(flt, base));
+            uart_log_str(logbuf);
+        }
+
+        uint8_t before = state;
+        switch (state) {
+        case S_WARMUP:
+            if (warm_ticks < 60000u) warm_ticks++;
+            if (flt < win_min) win_min = flt;
+            if (flt > win_max) win_max = flt;
+            if ((tick % 10) == 0) {                                  /* live stats twice a second */
+                sprintf(line, "TIME   %u S", warm_ticks / 20);  stat(1, line, TFT_WHITE);
+                sprintf(line, "FLT    %u", flt);                stat(2, line, TFT_WHITE);
+                sprintf(line, "MILLIV %u", sampler_mv(flt));    stat(3, line, TFT_WHITE);
+                sprintf(line, "SPREAD %u / %u", win_max - win_min, STABLE_COUNTS); stat(4, line, TFT_CYAN);
+                sprintf(line, "MIN    %u S", WARMUP_MIN_S);     stat(5, line, TFT_WHITE);
+                stat(6, warm_ticks / 20 < WARMUP_MIN_S ? "HEATING" : "WAITING FOR STEADY", TFT_YELLOW);
+            }
+            if (++win_n >= STABLE_WIN || start_edge) {
+                if (start_edge || (warm_ticks / 20 >= WARMUP_MIN_S && win_max - win_min <= STABLE_COUNTS)) {
+                    base = prev_base = flt;
+                    signal_init(flt);
+                    sprintf(logbuf, "W,%u,%u\r\n", warm_ticks / 20, flt);  /* warm-up seconds, clean-air FLT */
+                    uart_log_str(logbuf);
+                    enter_ready(0);
+                } else {
+                    win_n = 0; win_min = 0xFFFF; win_max = 0;
+                }
+            }
+            break;
+        case S_READY:
+            if (reset_edge) {
+                label = (uint8_t)((label + 1) & 3);
+                show_next_label();
+            } else if (start_edge) {
+                run_countdown_and_start();
+            }
+            break;
+        case S_RECORD:
+            rec_t += TICK_MS;
+            if (flt > peak) { peak = flt; t_peak = rec_t; }
+            if (flt < dip_min) dip_min = flt;
+            if ((tick % 4) == 0) {
+                sprintf(line, "TIME   %u S", rec_t / 1000);              stat(2, line, TFT_WHITE);
+                sprintf(line, "FLT    %u", flt);                         stat(3, line, TFT_WHITE);
+                sprintf(line, "RISE   %u", signal_above(peak, base));    stat(4, line, TFT_CYAN);
+            }
+            if (reset_edge) { trial--; enter_ready(0); }                 /* cancelled: test number is reused */
+            else if (rec_t >= RECORD_MS) show_result();
+            break;
+        case S_RESULT:
+            clear_t += TICK_MS;
+            if (!cleared) {
+                if (flt <= base + CLEAR_COUNTS) clear_ok_t += TICK_MS; else clear_ok_t = 0;
+                if ((tick % 10) == 0) {
+                    sprintf(line, "CLEARING %lu S FLT %u", clear_t / 1000, flt);
+                    stat(9, line, TFT_YELLOW);
+                }
+                if (clear_ok_t >= CLEAR_HOLD_MS || reset_edge || clear_t >= CLEAR_MAX_S * 1000UL) {
+                    uint32_t rec_ms = reset_edge ? 0 : clear_t - clear_ok_t;   /* time until it first got back */
+                    sprintf(logbuf, "C,%u,%lu\r\n", trial, rec_ms);
+                    uart_log_str(logbuf);
+                    sprintf(line, "RECOVERY %lu S", rec_ms / 1000);
+                    stat(9, line, TFT_GREEN);
+                    cleared = 1;
+                    enter_ready(1);                                     /* stats stay up until the next Start */
+                }
+            }
+            break;
+        }
+        if (state != before) last = buttons_ms();
+    }
+    return 0;
+}
