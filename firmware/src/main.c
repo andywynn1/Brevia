@@ -7,6 +7,10 @@
  * (CLEARING screen) that holds the next test until the reading is back near the old baseline.
  * The version before these changes is saved as main_pre_bac.c.txt.
  * The simulated-sensor version is saved as main_ui_sim.c.txt.
+ * Dec 11: per-blow UART stream for analysis (Kalman builds). From the go beep, every 10 ms sample is sent as an
+ * S line; after 12 s a P line (6 s prediction vs real peak) and an L line (latency stats). UART is interrupt driven
+ * and the sample ring is also drained during delay_ms(), so beeps and jingles no longer overflow it.
+ * Screen, LED bar, buzzer and button behavior are unchanged. Version before this: main_pre_uartlog.c.txt.
  * sampler.c, signal.c, uart_log.c and breath.c must be in the MPLAB project. */
 #include <xc.h>
 #include <stdio.h>
@@ -18,6 +22,12 @@
 #include "signal.h"
 #include "uart_log.h"
 #include "breath.h"
+#include "brevia_config.h"
+#include "kalman.h"
+
+#define TUNING      (BREVIA_KALMAN && BREVIA_DEBUG)    /* tuning build: full read, all stats on screen */
+#define FAST_RESULT (BREVIA_KALMAN && !BREVIA_DEBUG)   /* demo with Kalman: result at the 6 s prediction */
+#define READ_END_MS (FAST_RESULT ? PRED_MS : BLOW_MAX_MS)
 
 #pragma config POSCMOD = NONE
 #pragma config I2C1SEL = PRI
@@ -35,15 +45,15 @@
 #pragma config JTAGEN = OFF
 
 /* Tunable values. */
-#define WARMUP_SECONDS   30     /* shortest warm-up, keep clean air */
 #define CAL_MS           5000   /* stability window; its average becomes the baseline */
 #define STABLE_COUNTS    6      /* warm-up ends when the reading moves no more than this within one window */
 #define REF_PEAK_COUNTS  200    /* rise that scores 100, from the Dec 8 vodka towel tests (straight 75, diluted 48, water 5) */
 #define BAND_YELLOW      30     /* PLACEHOLDER: score at or above this is yellow */
 #define BAND_RED         70     /* PLACEHOLDER: score at or above this is red */
 #define MIN_RISE         5      /* Dec 9: water squeezes rose 1 to 4, so 5 or more counts as alcohol */
-#define BLOW_MAX_MS      20000  /* measuring ends after this long even if the reading never falls back */
-#define BLOW_MIN_MS      14000   /* never end on fall-back before this */
+#define BLOW_MAX_MS      12000  /* measuring ends after this long. Dec 10: vodka peaked at 3.7-5.2 s (was 20000) */
+#define PEAK_WINDOW_MS   10000   /* only peaks up to here count: vodka peaked by 11-12 s on Dec 9; later creep is drift, not alcohol */
+#define BLOW_MIN_MS      8000    /* never end on fall-back before this (was 14000) */
 #define TICK_MS          50
 #define CLEAR_COUNTS     8      /* FILL IN: next test allowed once FLT is within this many counts of the old baseline */
 #define CLEAR_HOLD_MS    3000   /* ... and has stayed there this long */
@@ -74,7 +84,12 @@
 #define TAG_ONE    "WORLD'S LEAST PRECISE BREATHALYZER"   /* one line, up to 38 characters */
 #define WEAK_DIP   3            /* a real blow cools the sensor; less dip than this and no rise = TOO WEAK */
 #define MAGENTA    0xF81F
+#define PRED_MS    6000         /* Kalman build: predict the final peak this long after the blow starts */
+#if TUNING
+#define FAKE_ODDS  0            /* tuning build: no fake-out, every result is real */
+#else
 #define FAKE_ODDS  3            /* a confident result fakes the opposite first, 1 time in this many (0 = never) */
+#endif
 #define FAKE_DRUNK 120          /* BAC x1000 at or above this counts as clearly drunk */
 static const char *const quips[] = {                 /* rotate on LOADING UP, up to 38 characters */
     "CONSULTING THE BARTENDER",
@@ -111,6 +126,7 @@ static const cat_t cats[] = {
 
 static uint8_t  state;
 static uint16_t base, flt, raw, peak;
+static uint32_t ready_q4;       /* clean-air average while READY (x16, ~0.8 s): the baseline for the next blow */
 static uint16_t blow_t, warm_t;
 static uint32_t cal_sum;
 static uint16_t cal_n, cal_min, cal_max;
@@ -124,9 +140,65 @@ static uint16_t dip_min, pk_x;
 static uint8_t  on = 1, beeps;      /* flash state of the result bar */
 static uint16_t flash_t;
 static char res_txt[8];
+#if BREVIA_KALMAN
+static uint16_t pred_peak, pred_bac, kf_q15_us10, kf_float_us10;
+static uint8_t  pred_done;
+static uint16_t t_pk;           /* ms after the blow beep when the real peak happened */
+#endif
 static uint16_t hist[3] = {0xFFFF, 0xFFFF, 0xFFFF};   /* last 3 BAC x1000, newest first; 0xFFFF = none yet */
 static uint16_t last_x;
-static char logbuf[64];
+static char logbuf[96];
+
+#if BREVIA_KALMAN
+/* ---- per-blow UART stream ----
+ * S,trial,n,raw,flt,kf,pred,lat_us,dt_us   one per 10 ms sample, n = 0 at the go beep, for LOG_SAMPLES samples
+ * P,trial,base,pred_peak,pred_rise,pred_bac,real_peak,real_rise,real_bac,t_peak_ms,screen,shown_bac,complete
+ * L,trial,n,p50_us,p99_us,max_us,cpu_avg_us10,cpu_max_us10,ring_dropped,uart_dropped
+ * real_peak is the highest 8-sample average in the first PEAK_WINDOW_MS. screen: R result, W too weak, X cancelled. */
+#define LOG_SAMPLES 1200        /* 12 s of S lines, about 3.5 KB/s, a third of what 115200 baud carries */
+static uint8_t  lg_on, lg_done;
+static uint16_t lg_n, lg_trial, lg_base, lg_peak, lg_tpk, lg_prev_t;
+static char     lg_out = 'X';
+static char     slbuf[48];
+
+static char *put_u(char *p, uint16_t v) {      /* faster than sprintf, this runs 100 times a second */
+    char t[5];
+    uint8_t n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) *p++ = t[--n];
+    *p++ = ',';
+    return p;
+}
+
+static void log_sample(const sample_t *s, uint16_t lat_us) {
+    char *p = slbuf;
+    uint16_t dt;
+    if (!lg_on) return;
+    dt = (uint16_t)(lg_n ? (uint16_t)(s->t_isr - lg_prev_t) * 4u : 0);   /* sample period, us: shows the 100 Hz timing holds */
+    lg_prev_t = s->t_isr;
+    if (lg_n < PEAK_WINDOW_MS / 10 && s->flt > lg_peak) { lg_peak = s->flt; lg_tpk = (uint16_t)(lg_n * 10u); }
+    *p++ = 'S'; *p++ = ',';
+    p = put_u(p, lg_trial); p = put_u(p, lg_n); p = put_u(p, s->raw); p = put_u(p, s->flt);
+    p = put_u(p, kf_level()); p = put_u(p, kf_predict_peak()); p = put_u(p, lat_us); p = put_u(p, dt);
+    p[-1] = '\r'; *p++ = '\n'; *p = 0;
+    uart_log_str(slbuf);
+    if (++lg_n >= LOG_SAMPLES) { lg_on = 0; lg_done = 1; }
+}
+
+static void log_finish(uint8_t complete) {
+    uint16_t rr = signal_above(lg_peak, lg_base), pr = signal_above(pred_peak, lg_base);
+    uint16_t rbac = (rr >= MIN_RISE) ? breath_bac_x1000(breath_mgl_x1000(breath_ratio_x1000(lg_peak, lg_base))) : 0;
+    kf_stats_t st;
+    lg_on = 0; lg_done = 0;
+    sprintf(logbuf, "P,%u,%u,%u,%u,%u,%u,%u,%u,%u,%c,%u,%u\r\n", lg_trial, lg_base, pred_peak, pr, pred_bac,
+            lg_peak, rr, rbac, lg_tpk, lg_out, lg_out == 'R' ? res_bac : 0, complete);
+    uart_log_str(logbuf);
+    kf_stats(&st);
+    sprintf(logbuf, "L,%u,%lu,%u,%u,%u,%u,%u,%u,%u\r\n", lg_trial, st.n, st.lat_p50_us, st.lat_p99_us, st.lat_max_us,
+            st.cpu_avg_us10, st.cpu_max_us10, st.dropped, uart_log_dropped());
+    uart_log_str(logbuf);
+}
+#endif
 
 static uint16_t banner_bg = TFT_BLUE;
 
@@ -174,6 +246,28 @@ static void bac_text(char *dst, uint16_t bac) {
 
 static void draw_strip(uint16_t uptime_s) {
     char tmp[44], line[44];
+#if TUNING
+    if (state == S_RESULT) {     /* predicted (at 6 s) vs real result */
+        char a[8], b[8];
+        bac_text(a, pred_bac); bac_text(b, res_bac);
+        sprintf(tmp, "PRED %s @%uS  REAL %s @%u.%uS", a, PRED_MS / 1000, b, t_pk / 1000, (t_pk % 1000) / 100);
+        sprintf(line, "%-38.38s", tmp);
+        tft_text(PAD, STRIP_Y, line, 1, MAGENTA, TFT_BLACK);
+        sprintf(tmp, "RISE %u PRED %u BASE %u R %u.%03u", res_rise, signal_above(pred_peak, base), base,
+                res_ratio / 1000, res_ratio % 1000);
+    } else {                     /* latency: ISR entry to filter done; filter cost Q15 vs float */
+        kf_stats_t st;
+        kf_stats(&st);
+        sprintf(tmp, "LAT P50 %u P99 %u MAX %uUS", st.lat_p50_us, st.lat_p99_us, st.lat_max_us);
+        sprintf(line, "%-38.38s", tmp);
+        tft_text(PAD, STRIP_Y, line, 1, TFT_CYAN, TFT_BLACK);
+        sprintf(tmp, "KF Q15 %u.%uUS FLOAT %u.%uUS DROP %u", kf_q15_us10 / 10, kf_q15_us10 % 10,
+                kf_float_us10 / 10, kf_float_us10 % 10, st.dropped);
+    }
+    (void)uptime_s;
+    sprintf(line, "%-38.38s", tmp);
+    tft_text(PAD, STRIP_Y + 12, line, 1, GRAY, TFT_BLACK);
+#else
     if (state == S_RESULT)       /* result details live in the bottom bar */
         sprintf(tmp, "RISE %u  RATIO %u.%03u  BASE %u", res_rise, res_ratio / 1000, res_ratio % 1000, base);
     else
@@ -183,6 +277,7 @@ static void draw_strip(uint16_t uptime_s) {
     sprintf(tmp, "RAW %u  %uMV  FLT %u", raw, sampler_mv(raw), flt);
     sprintf(line, "%-38.38s", tmp);
     tft_text(PAD, STRIP_Y + 12, line, 1, GRAY, TFT_BLACK);
+#endif
 }
 
 static void enter_state(uint8_t s) {
@@ -205,6 +300,7 @@ static void enter_state(uint8_t s) {
         last_shown = 0xFFFF;
         break;
     case S_READY:
+        ready_q4 = (uint32_t)flt << 4;
         draw_banner("READY", DKGREEN);
         text_c(38, "BREVIA", 4, TFT_WHITE, TFT_BLACK);
         text_c(74, TAG_ONE, 1, ORANGE, TFT_BLACK);
@@ -230,42 +326,54 @@ static void enter_state(uint8_t s) {
         draw_banner("GET READY", ORANGE);
         text_c(70, "DON'T BLOW YET", 2, TFT_YELLOW, TFT_BLACK);
         {
-            uint32_t sum = 0;
             uint8_t sec, i;
-            for (sec = 3; sec > 0; sec--) {                            /* 3 2 1: average clean air into the baseline */
+            signal_init((uint16_t)(ready_q4 >> 4));                    /* baseline = clean air just before the press */
+            base = signal_baseline();
+            for (sec = 3; sec > 0; sec--) {                            /* 3 2 1: get the mouth or bottle in place, no blowing */
                 sprintf(line, "%u", sec);
                 text_c(120, line, 12, TFT_WHITE, TFT_BLACK);
                 for (i = 0; i < 10; i++) {
                     if (i == 0) buzzer_set(2700);                       /* tick on each count */
                     delay_ms(100);
                     if (i == 0) buzzer_set(0);
-                    sum += sampler_filtered();
                 }
             }
-            signal_init((uint16_t)(sum / 30));
-            base = signal_baseline();
         }
         tft_rect(0, BANNER_H, TFT_WIDTH, STRIP_Y - BANNER_H, TFT_BLACK);
         draw_banner("BLOW NOW", TFT_RED);
         tft_rect(PAD, BAR_Y, TFT_WIDTH - 2 * PAD, 24, TFT_WHITE);      /* bar outline */
         tft_rect(PAD + 2, BAR_Y + 2, BAR_INNER, 20, TFT_BLACK);
         tft_rect(PAD, TR_Y + TR_H, TR_W, 1, GRAY);                     /* trace baseline */
-        tft_rect(PAD, TR_Y, (uint16_t)((uint32_t)TR_W * (BLOW_SECS * 1000u) / BLOW_MAX_MS), TR_H, DKBLUE);   /* blow window shaded */
+        tft_rect(PAD, TR_Y, (uint16_t)((uint32_t)TR_W * (BLOW_SECS * 1000u) / READ_END_MS), TR_H, DKBLUE);   /* blow window shaded */
         text_c(TR_Y + TR_H + 6, "BLOW      READ", 1, GRAY, TFT_BLACK);
         last_x = 0;
         pk_x = 0xFFFF;
+#if BREVIA_KALMAN
+        kf_service();                                                  /* countdown samples go to the old run */
+        if (lg_on || lg_done) log_finish(lg_done);
+        kf_reset(base);
+        kf_stats_clear();                                              /* latency stats per blow */
+        pred_done = 0; pred_peak = base; pred_bac = 0; t_pk = 0;
+#endif
         peak = sampler_filtered();
         dip_min = base;
         blow_t = 0;
         trial++;
         sprintf(logbuf, "B,%u,%u\r\n", trial, base);
         uart_log_str(logbuf);
+#if BREVIA_KALMAN
+        lg_trial = trial; lg_base = base; lg_n = 0; lg_peak = 0; lg_tpk = 0; lg_out = 'X';
+        lg_on = 1;                                                     /* S lines from here (n = 0 at the go beep) */
+#endif
         trace_x = 0;
         buzzer_set(2700); delay_ms(400); buzzer_set(0);              /* go: long beep */
         bar_w = 0;
         last_shown = 0xFFFF;
         break;
     case S_RESULT: {
+#if BREVIA_KALMAN
+        lg_out = 'R';
+#endif
         uint16_t sc = signal_score(peak, base, REF_PEAK_COUNTS);
         uint16_t rise = signal_above(peak, base);
         uint8_t  cal = breath_calibrated();
@@ -278,7 +386,7 @@ static void enter_state(uint8_t s) {
         res_cat = cal ? cat_of(res_bac) : (sc >= BAND_RED ? 2 : 0);
         lvl = res_cat;
         col = cats[res_cat].color;
-        if (cal && FAKE_ODDS && ((buttons_ms() ^ raw ^ trial) % FAKE_ODDS) == 0 &&
+        if (cal && FAKE_ODDS && ((buttons_ms() ^ raw ^ trial) % (FAKE_ODDS ? FAKE_ODDS : 1)) == 0 &&
             ((res_bac == 0 && rise < MIN_RISE) || res_bac >= FAKE_DRUNK)) {   /* clearly sober or clearly drunk */
             uint8_t real = res_cat;
             res_cat = (real == 0) ? (uint8_t)(N_CATS - 1) : 0;         /* the opposite extreme */
@@ -319,6 +427,9 @@ static void enter_state(uint8_t s) {
         play(cats[res_cat].tune);                                      /* each category has its own jingle */
         break; }
     case S_WEAK:
+#if BREVIA_KALMAN
+        lg_out = 'W';
+#endif
         draw_banner("TOO WEAK", ORANGE);
         text_c(90, "BLOW AGAIN", 3, ORANGE, TFT_BLACK);
         text_c(140, "LONGER AND CLOSER", 2, TFT_WHITE, TFT_BLACK);
@@ -349,8 +460,20 @@ int main(void) {
     sampler_init();             /* first: AN0 analog, everything else digital, Timer3 sampling at 100 Hz */
     buttons_init();
     buzzer_init();
+#if BREVIA_KALMAN
+    kf_bench(&kf_q15_us10, &kf_float_us10);                            /* one-time Q15 vs float timing */
+    kf_reset(sampler_filtered());
+#endif
     uart_log_init();
     uart_log_str("\r\n# BREVIA LOG. D,ms,state,raw,flt,base,ratio_x1000 / B,trial,base / R,trial,base,peak,rise,ratio_x1000,mgl_x1000,bac_x1000\r\n");
+#if BREVIA_KALMAN
+    uart_log_str("# S,trial,n,raw,flt,kf,pred,lat_us,dt_us / P,trial,base,pred_peak,pred_rise,pred_bac,real_peak,real_rise,real_bac,t_peak_ms,screen,shown_bac,complete\r\n");
+    uart_log_str("# L,trial,n,p50_us,p99_us,max_us,cpu_avg_us10,cpu_max_us10,ring_dropped,uart_dropped / K,q15_us10,float_us10\r\n");
+    sprintf(logbuf, "K,%u,%u\r\n", kf_q15_us10, kf_float_us10);
+    uart_log_str(logbuf);
+    kf_set_hook(log_sample);                                           /* S lines come from the sample stream itself */
+    delay_set_hook(kf_service);                                        /* keep draining the ring during beeps and jingles */
+#endif
     buzzer_set(2000); delay_ms(150); buzzer_set(0);
 
     flt = sampler_filtered();
@@ -360,9 +483,15 @@ int main(void) {
     tft_init();
     tft_fill(TFT_BLACK);
     enter_state(S_WARMUP);
+    last = buttons_ms();        /* start the tick clock now: setup took a few seconds, do not replay them */
 
     while (1) {
-        uint16_t t = buttons_ms();
+        uint16_t t;
+#if BREVIA_KALMAN
+        kf_service();                                                   /* drain the ISR ring every pass, not every tick */
+        if (lg_done) log_finish(1);                                     /* 12 s after the go beep: P and L lines */
+#endif
+        t = buttons_ms();
         if ((uint16_t)(t - last) < TICK_MS) continue;
         last += TICK_MS;
         tick++;
@@ -383,35 +512,52 @@ int main(void) {
         uint8_t before = state;
         switch (state) {
         case S_WARMUP: {
-            uint16_t left;
+            /* No fixed timer: ready once FLT moves no more than STABLE_COUNTS within one CAL_MS window.
+             * The estimate assumes the drift shrinks by the same factor each window, as a heating sensor does. */
+            static uint16_t prev_d;
+            static int32_t est_ms;                                     /* -1 = no estimate yet */
+            uint16_t shown;
+            if (warm_t == 0) { prev_d = 0; est_ms = -1; }
             if (warm_t < 60000u) warm_t += TICK_MS;
-            left = (warm_t >= WARMUP_SECONDS * 1000u) ? 0 : (uint16_t)(WARMUP_SECONDS - warm_t / 1000u);
-            if (left != last_shown) {
-                last_shown = left;
-                if (left) sprintf(line, "READY IN %2u S", left);
-                else      sprintf(line, " SETTLING... ");
+            if (est_ms > 0) est_ms -= TICK_MS;
+            shown = est_ms < 0 ? 0xFFFE : (uint16_t)((est_ms + 999) / 1000);
+            if (shown != last_shown) {
+                last_shown = shown;
+                if (est_ms < 0)       sprintf(line, " CHECKING... ");
+                else if (shown > 0)   sprintf(line, "READY IN ~%-3u", shown);
+                else                  sprintf(line, "ALMOST READY ");
                 text_c(222, line, 2, TFT_WHITE, TFT_BLACK);
             }
             if (warm_t % 3000u == TICK_MS) {                            /* a new quip every 3 s */
-                char q[40];
-                sprintf(q, "%-30.30s", quips[(warm_t / 3000u) % N_QUIPS]);
-                text_c(250, q, 1, GRAY, TFT_BLACK);
+                tft_rect(PAD, 250, TFT_WIDTH - 2 * PAD, 8, TFT_BLACK);   /* clear the old quip, then centre the new one */
+                text_c(250, quips[(warm_t / 3000u) % N_QUIPS], 1, GRAY, TFT_BLACK);
             }
             cal_sum += flt;
             cal_n++;
             if (flt < cal_min) cal_min = flt;
             if (flt > cal_max) cal_max = flt;
             if (cal_n >= CAL_MS / TICK_MS || start_edge) {
-                if (start_edge || (warm_t >= WARMUP_SECONDS * 1000u && cal_max - cal_min <= STABLE_COUNTS)) {
+                uint16_t d = cal_max - cal_min;                         /* how much it moved this window */
+                if (start_edge || d <= STABLE_COUNTS) {
                     signal_init((uint16_t)(cal_sum / cal_n));          /* fixed until the next calibration */
                     base = signal_baseline();
                     enter_state(S_READY);
                 } else {
+                    if (prev_d > d) {                                   /* shrinking: count windows until it is small enough */
+                        uint32_t dd = d;
+                        uint8_t n = 0;
+                        while (dd > STABLE_COUNTS && n < 60) { dd = dd * d / prev_d; n++; }
+                        est_ms = (int32_t)n * CAL_MS;
+                    } else if (prev_d != 0) {
+                        est_ms = 60000;                                 /* not settling yet: show the long wait */
+                    }
+                    prev_d = d;
                     cal_sum = 0; cal_n = 0; cal_min = 0xFFFF; cal_max = 0;
                 }
             }
             break; }
         case S_READY:
+            ready_q4 = ready_q4 - (ready_q4 >> 4) + flt;
             if (start_edge) enter_state(S_BLOW);
             else if (reset_edge) enter_state(S_WARMUP);                /* recalibrate */
             break;
@@ -419,7 +565,11 @@ int main(void) {
             uint16_t a, sc, h, w, rise;
             blow_t += TICK_MS;
             if (flt < dip_min) dip_min = flt;
-            if (flt > peak) { peak = flt; if (signal_above(peak, base) >= 2) pk_x = 0xFFFE; }   /* new peak: move marker below */
+            if (flt > peak && blow_t <= PEAK_WINDOW_MS) {
+#if BREVIA_KALMAN
+                t_pk = blow_t;
+#endif
+                peak = flt; if (signal_above(peak, base) >= 2) pk_x = 0xFFFE; }   /* new peak: move marker below */
             a = signal_above(flt, base);
             sc = (blow_t < 5000u) ? (uint16_t)(5 - blow_t / 1000u) : 0;   /* seconds of blowing left */
             if (sc != last_shown) {
@@ -431,24 +581,55 @@ int main(void) {
             }
             /* Progress bar: fills green over the 5 s blow, then refills yellow while it keeps reading. */
             if (blow_t <= BLOW_SECS * 1000u) w = (uint16_t)((uint32_t)blow_t * BAR_INNER / (BLOW_SECS * 1000u));
-            else w = (uint16_t)((uint32_t)(blow_t - BLOW_SECS * 1000u) * BAR_INNER / (BLOW_MAX_MS - BLOW_SECS * 1000u));
+            else w = (uint16_t)((uint32_t)(blow_t - BLOW_SECS * 1000u) * BAR_INNER / (READ_END_MS - BLOW_SECS * 1000u));
             if (w > BAR_INNER) w = BAR_INNER;
             if (blow_t > BLOW_SECS * 1000u && blow_t - TICK_MS <= BLOW_SECS * 1000u) bar_w = 0;   /* start the yellow pass */
             if (w > bar_w) tft_rect(PAD + 2 + bar_w, BAR_Y + 2, w - bar_w, 20, blow_t <= BLOW_SECS * 1000u ? TFT_GREEN : TFT_YELLOW);
             bar_w = w;
             if (blow_t > BLOW_SECS * 1000u) {                           /* drumroll that speeds up while it reads */
                 uint16_t since = (uint16_t)(blow_t - BLOW_SECS * 1000u);
-                uint16_t per = since < 4000u ? 400 : (since < 8000u ? 250 : (since < 11000u ? 150 : 100));
+                uint16_t per = since < 2500u ? 400 : (since < 4500u ? 250 : (since < 6000u ? 150 : 100));
                 if ((since % per) < TICK_MS) { buzzer_set(2200); delay_ms(15); buzzer_set(0); }
             }
             /* Trace: x is time across the whole window, drawn over the shaded blow window. */
             h = (uint16_t)(((uint32_t)a * (TR_H - 2)) / TRACE_FULL);
             if (h > TR_H - 2) h = TR_H - 2;
-            trace_x = (uint16_t)((uint32_t)blow_t * (TR_W - 2) / BLOW_MAX_MS);
+            trace_x = (uint16_t)((uint32_t)blow_t * (TR_W - 2) / READ_END_MS);
             while (last_x <= trace_x) {                                 /* fill every column, no gaps */
                 tft_rect(PAD + last_x, TR_Y + TR_H - 2 - h, 2, 2, TFT_CYAN);
+#if TUNING
+                {   /* Kalman level on top of the raw trace, in yellow */
+                    uint16_t kh = (uint16_t)(((uint32_t)signal_above(kf_level(), base) * (TR_H - 2)) / TRACE_FULL);
+                    if (kh > TR_H - 2) kh = TR_H - 2;
+                    tft_rect(PAD + last_x, TR_Y + TR_H - 2 - kh, 1, 1, TFT_YELLOW);
+                }
+#endif
                 last_x++;
             }
+#if BREVIA_KALMAN
+            if (!pred_done && blow_t >= PRED_MS) {                      /* early prediction of the final peak */
+                uint16_t ph, pr;
+                char pb[8];
+                pred_done = 1;
+                pred_peak = kf_predict_peak();
+                if (pred_peak < peak) pred_peak = peak;                 /* the peak already seen is the floor */
+#if FAST_RESULT
+                peak = pred_peak;                                       /* demo: the prediction is the result */
+#endif
+                pr = signal_above(pred_peak, base);
+                pred_bac = (pr >= MIN_RISE) ? breath_bac_x1000(breath_mgl_x1000(breath_ratio_x1000(pred_peak, base))) : 0;
+#if TUNING
+                ph = (uint16_t)(((uint32_t)pr * (TR_H - 2)) / TRACE_FULL);
+                if (ph > TR_H - 2) ph = TR_H - 2;
+                tft_rect(PAD + trace_x, TR_Y + TR_H - 2 - ph, TR_W - trace_x, 1, MAGENTA);   /* predicted level from here on */
+                bac_text(pb, pred_bac);
+                sprintf(line, "PREDICT %s", pb);
+                tft_text(TFT_WIDTH - PAD - 78, TR_Y - 24, line, 1, MAGENTA, TFT_BLACK);
+#else
+                (void)ph; (void)pb;
+#endif
+            }
+#endif
             if (pk_x == 0xFFFE) {                                       /* peak marker: red tick above the trace + value */
                 static uint16_t old_x = 0xFFFF;
                 if (blow_t <= TICK_MS) old_x = 0xFFFF;
@@ -462,8 +643,8 @@ int main(void) {
             rise = signal_above(peak, base);
             if (reset_edge) enter_state(S_READY);
             else if (blow_t >= BLOW_MIN_MS && rise >= MIN_RISE && flt <= base + rise / 2) enter_state(S_RESULT);   /* breath peaked and fell back by half */
-            else if (blow_t >= BLOW_MAX_MS)
-                enter_state(rise < MIN_RISE && (dip_min >= base || base - dip_min < WEAK_DIP) ? S_WEAK : S_RESULT);
+            else if (blow_t >= READ_END_MS)
+                enter_state(!TUNING && rise < MIN_RISE && (dip_min >= base || base - dip_min < WEAK_DIP) ? S_WEAK : S_RESULT);
             break; }
         case S_RESULT:
             if (flash_n) {                                              /* flashing categories, speed from the table */

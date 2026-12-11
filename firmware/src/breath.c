@@ -14,7 +14,8 @@
  * Expect about +/-0.03 BAC near 0.08, worse above 0.15. One ADC count is about 0.015 BAC at this baseline.
  * The uncalibrated version is breath_uncal.c.txt. */
 #define CAL_POINTS 7
-static const uint16_t cal_ratio[] = { 1000, 940, 861, 700, 500, 300, 168 };
+static const uint16_t cal_ratio[] = { 1000, 900, 861, 700, 500, 300, 168 };
+/* Dec 10: sober-breath floor moved from 0.940 to 0.900. A sober blow read TIPSY under the old floor; check against tonight's air runs. */
 static const uint16_t cal_mgl[]   = {    0,   0, 560, 658, 856, 1272, 2000 };
 
 /* Breath through the tube is diluted more than air bubbled through a jar would be,

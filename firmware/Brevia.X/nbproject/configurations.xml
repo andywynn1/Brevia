@@ -28,6 +28,7 @@
       <itemPath>../src/sampler.c</itemPath>
       <itemPath>../src/uart_log.c</itemPath>
       <itemPath>../src/breath.c</itemPath>
+      <itemPath>../src/kalman.c</itemPath>
     </logicalFolder>
   </logicalFolder>
   <sourceRootList>
@@ -263,6 +264,8 @@
                   value="${memories.instruction.ram.ranges}"/>
         <property key="memories.programmemory" value="true"/>
         <property key="memories.programmemory.ranges" value="0-abfb"/>
+        <property key="programmerToGoFilePath"
+                  value="/Users/andrew/Desktop/brevia/firmware/Brevia.X/debug/default/Brevia_ptg"/>
         <property key="programoptions.donoteraseauxmem" value="false"/>
         <property key="programoptions.eraseb4program" value="true"/>
         <property key="programoptions.pgmentry.voltage" value="low"/>
@@ -342,6 +345,8 @@
                   value="${memories.instruction.ram.ranges}"/>
         <property key="memories.programmemory" value="true"/>
         <property key="memories.programmemory.ranges" value="0-abfb"/>
+        <property key="programmerToGoFilePath"
+                  value="/Users/andrew/Desktop/brevia/firmware/Brevia.X/debug/default/Brevia_ptg"/>
         <property key="programoptions.donoteraseauxmem" value="false"/>
         <property key="programoptions.eraseb4program" value="true"/>
         <property key="programoptions.pgmentry.voltage" value="low"/>

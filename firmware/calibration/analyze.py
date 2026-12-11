@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Brevia MQ-3 calibration: reads the filled-in data sheet and prints the table for breath.c.
+Given a demo-build log (S/P/L lines) it runs kalman_report.py instead: predicted vs real peak and latency plots.
 
 Usage:  python3 analyze.py brevia_datasheet.csv
 Needs only the Python standard library.
@@ -23,6 +24,16 @@ def ratio(base, peak):
 # vodka_mgl defaults to 0.600 (1/2 tsp vodka in 500 mL water), bottle_temp_c to 34.
 path = sys.argv[1] if len(sys.argv) > 1 else "brevia_datasheet.csv"
 text = open(path).read().splitlines()
+
+# Dec 11: a log from the demo build with per-sample S lines gets the Kalman / latency report instead.
+def _tag(l):
+    f = l.split(",")
+    if f and ":" in f[0]: f = f[1:]          # serial_log.py puts the PC time first
+    return f
+if any(_tag(l)[:1] in (["S"], ["P"]) for l in text):
+    import kalman_report
+    kalman_report.run(path, [_tag(l) for l in text])
+    sys.exit()
 if any(",R," in l or l.startswith("R,") for l in text):
     vodka_mgl = sys.argv[2] if len(sys.argv) > 2 else "0.600"
     temp = sys.argv[3] if len(sys.argv) > 3 else "34"

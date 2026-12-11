@@ -51,17 +51,17 @@ OBJECTDIR=build/${CND_CONF}/${IMAGE_TYPE}
 DISTDIR=dist/${CND_CONF}/${IMAGE_TYPE}
 
 # Source Files Quoted if spaced
-SOURCEFILES_QUOTED_IF_SPACED=../src/buttons.c ../src/buzzer.c ../src/main.c ../src/ssd1306.c ../src/i2c.c ../src/tft.c ../src/signal.c ../src/sampler.c ../src/uart_log.c ../src/breath.c
+SOURCEFILES_QUOTED_IF_SPACED=../src/buttons.c ../src/buzzer.c ../src/main.c ../src/ssd1306.c ../src/i2c.c ../src/tft.c ../src/signal.c ../src/sampler.c ../src/uart_log.c ../src/breath.c ../src/kalman.c
 
 # Object Files Quoted if spaced
-OBJECTFILES_QUOTED_IF_SPACED=${OBJECTDIR}/_ext/1360937237/buttons.o ${OBJECTDIR}/_ext/1360937237/buzzer.o ${OBJECTDIR}/_ext/1360937237/main.o ${OBJECTDIR}/_ext/1360937237/ssd1306.o ${OBJECTDIR}/_ext/1360937237/i2c.o ${OBJECTDIR}/_ext/1360937237/tft.o ${OBJECTDIR}/_ext/1360937237/signal.o ${OBJECTDIR}/_ext/1360937237/sampler.o ${OBJECTDIR}/_ext/1360937237/uart_log.o ${OBJECTDIR}/_ext/1360937237/breath.o
-POSSIBLE_DEPFILES=${OBJECTDIR}/_ext/1360937237/buttons.o.d ${OBJECTDIR}/_ext/1360937237/buzzer.o.d ${OBJECTDIR}/_ext/1360937237/main.o.d ${OBJECTDIR}/_ext/1360937237/ssd1306.o.d ${OBJECTDIR}/_ext/1360937237/i2c.o.d ${OBJECTDIR}/_ext/1360937237/tft.o.d ${OBJECTDIR}/_ext/1360937237/signal.o.d ${OBJECTDIR}/_ext/1360937237/sampler.o.d ${OBJECTDIR}/_ext/1360937237/uart_log.o.d ${OBJECTDIR}/_ext/1360937237/breath.o.d
+OBJECTFILES_QUOTED_IF_SPACED=${OBJECTDIR}/_ext/1360937237/buttons.o ${OBJECTDIR}/_ext/1360937237/buzzer.o ${OBJECTDIR}/_ext/1360937237/main.o ${OBJECTDIR}/_ext/1360937237/ssd1306.o ${OBJECTDIR}/_ext/1360937237/i2c.o ${OBJECTDIR}/_ext/1360937237/tft.o ${OBJECTDIR}/_ext/1360937237/signal.o ${OBJECTDIR}/_ext/1360937237/sampler.o ${OBJECTDIR}/_ext/1360937237/uart_log.o ${OBJECTDIR}/_ext/1360937237/breath.o ${OBJECTDIR}/_ext/1360937237/kalman.o
+POSSIBLE_DEPFILES=${OBJECTDIR}/_ext/1360937237/buttons.o.d ${OBJECTDIR}/_ext/1360937237/buzzer.o.d ${OBJECTDIR}/_ext/1360937237/main.o.d ${OBJECTDIR}/_ext/1360937237/ssd1306.o.d ${OBJECTDIR}/_ext/1360937237/i2c.o.d ${OBJECTDIR}/_ext/1360937237/tft.o.d ${OBJECTDIR}/_ext/1360937237/signal.o.d ${OBJECTDIR}/_ext/1360937237/sampler.o.d ${OBJECTDIR}/_ext/1360937237/uart_log.o.d ${OBJECTDIR}/_ext/1360937237/breath.o.d ${OBJECTDIR}/_ext/1360937237/kalman.o.d
 
 # Object Files
-OBJECTFILES=${OBJECTDIR}/_ext/1360937237/buttons.o ${OBJECTDIR}/_ext/1360937237/buzzer.o ${OBJECTDIR}/_ext/1360937237/main.o ${OBJECTDIR}/_ext/1360937237/ssd1306.o ${OBJECTDIR}/_ext/1360937237/i2c.o ${OBJECTDIR}/_ext/1360937237/tft.o ${OBJECTDIR}/_ext/1360937237/signal.o ${OBJECTDIR}/_ext/1360937237/sampler.o ${OBJECTDIR}/_ext/1360937237/uart_log.o ${OBJECTDIR}/_ext/1360937237/breath.o
+OBJECTFILES=${OBJECTDIR}/_ext/1360937237/buttons.o ${OBJECTDIR}/_ext/1360937237/buzzer.o ${OBJECTDIR}/_ext/1360937237/main.o ${OBJECTDIR}/_ext/1360937237/ssd1306.o ${OBJECTDIR}/_ext/1360937237/i2c.o ${OBJECTDIR}/_ext/1360937237/tft.o ${OBJECTDIR}/_ext/1360937237/signal.o ${OBJECTDIR}/_ext/1360937237/sampler.o ${OBJECTDIR}/_ext/1360937237/uart_log.o ${OBJECTDIR}/_ext/1360937237/breath.o ${OBJECTDIR}/_ext/1360937237/kalman.o
 
 # Source Files
-SOURCEFILES=../src/buttons.c ../src/buzzer.c ../src/main.c ../src/ssd1306.c ../src/i2c.c ../src/tft.c ../src/signal.c ../src/sampler.c ../src/uart_log.c ../src/breath.c
+SOURCEFILES=../src/buttons.c ../src/buzzer.c ../src/main.c ../src/ssd1306.c ../src/i2c.c ../src/tft.c ../src/signal.c ../src/sampler.c ../src/uart_log.c ../src/breath.c ../src/kalman.c
 
 
 
@@ -149,6 +149,12 @@ ${OBJECTDIR}/_ext/1360937237/breath.o: ../src/breath.c  .generated_files/flags/d
 	@${RM} ${OBJECTDIR}/_ext/1360937237/breath.o 
 	${MP_CC} $(MP_EXTRA_CC_PRE)  ../src/breath.c  -o ${OBJECTDIR}/_ext/1360937237/breath.o  -c -mcpu=$(MP_PROCESSOR_OPTION)  -MP -MMD -MF "${OBJECTDIR}/_ext/1360937237/breath.o.d"      -g -D__DEBUG -D__MPLAB_DEBUGGER_SNAP=1    -omf=elf -DXPRJ_default=$(CND_CONF)    $(COMPARISON_BUILD)  -O0 -msmart-io=1 -Wall -msfr-warn=off    -mdfp="${DFP_DIR}/xc16"
 	
+${OBJECTDIR}/_ext/1360937237/kalman.o: ../src/kalman.c  .generated_files/flags/default/851d67ddfe396a74422b0428595d660979e51f7 .generated_files/flags/default/da39a3ee5e6b4b0d3255bfef95601890afd80709
+	@${MKDIR} "${OBJECTDIR}/_ext/1360937237" 
+	@${RM} ${OBJECTDIR}/_ext/1360937237/kalman.o.d 
+	@${RM} ${OBJECTDIR}/_ext/1360937237/kalman.o 
+	${MP_CC} $(MP_EXTRA_CC_PRE)  ../src/kalman.c  -o ${OBJECTDIR}/_ext/1360937237/kalman.o  -c -mcpu=$(MP_PROCESSOR_OPTION)  -MP -MMD -MF "${OBJECTDIR}/_ext/1360937237/kalman.o.d"      -g -D__DEBUG -D__MPLAB_DEBUGGER_SNAP=1    -omf=elf -DXPRJ_default=$(CND_CONF)    $(COMPARISON_BUILD)  -O0 -msmart-io=1 -Wall -msfr-warn=off    -mdfp="${DFP_DIR}/xc16"
+	
 else
 ${OBJECTDIR}/_ext/1360937237/buttons.o: ../src/buttons.c  .generated_files/flags/default/86d6d4b4f36a42df2ffc75c631852b81febaff35 .generated_files/flags/default/da39a3ee5e6b4b0d3255bfef95601890afd80709
 	@${MKDIR} "${OBJECTDIR}/_ext/1360937237" 
@@ -209,6 +215,12 @@ ${OBJECTDIR}/_ext/1360937237/breath.o: ../src/breath.c  .generated_files/flags/d
 	@${RM} ${OBJECTDIR}/_ext/1360937237/breath.o.d 
 	@${RM} ${OBJECTDIR}/_ext/1360937237/breath.o 
 	${MP_CC} $(MP_EXTRA_CC_PRE)  ../src/breath.c  -o ${OBJECTDIR}/_ext/1360937237/breath.o  -c -mcpu=$(MP_PROCESSOR_OPTION)  -MP -MMD -MF "${OBJECTDIR}/_ext/1360937237/breath.o.d"        -g -omf=elf -DXPRJ_default=$(CND_CONF)    $(COMPARISON_BUILD)  -O0 -msmart-io=1 -Wall -msfr-warn=off    -mdfp="${DFP_DIR}/xc16"
+	
+${OBJECTDIR}/_ext/1360937237/kalman.o: ../src/kalman.c  .generated_files/flags/default/e2073d6d03197192ce7e56df53e2611074769e20 .generated_files/flags/default/da39a3ee5e6b4b0d3255bfef95601890afd80709
+	@${MKDIR} "${OBJECTDIR}/_ext/1360937237" 
+	@${RM} ${OBJECTDIR}/_ext/1360937237/kalman.o.d 
+	@${RM} ${OBJECTDIR}/_ext/1360937237/kalman.o 
+	${MP_CC} $(MP_EXTRA_CC_PRE)  ../src/kalman.c  -o ${OBJECTDIR}/_ext/1360937237/kalman.o  -c -mcpu=$(MP_PROCESSOR_OPTION)  -MP -MMD -MF "${OBJECTDIR}/_ext/1360937237/kalman.o.d"        -g -omf=elf -DXPRJ_default=$(CND_CONF)    $(COMPARISON_BUILD)  -O0 -msmart-io=1 -Wall -msfr-warn=off    -mdfp="${DFP_DIR}/xc16"
 	
 endif
 

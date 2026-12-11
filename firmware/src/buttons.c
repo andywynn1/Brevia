@@ -59,7 +59,12 @@ uint8_t button_down(uint8_t id)       { return down[id]; }
 uint16_t button_presses(uint8_t id)   { return presses[id]; }
 uint16_t buttons_ms(void)             { return ms_count; }
 
+static void (*delay_hook)(void);
+void delay_set_hook(void (*fn)(void)) { delay_hook = fn; }
+
 void delay_ms(uint16_t ms) {
     uint16_t start = ms_count;
-    while ((uint16_t)(ms_count - start) < ms);
+    while ((uint16_t)(ms_count - start) < ms) {
+        if (delay_hook) delay_hook();     /* timing still comes from ms_count, so delays stay the same length */
+    }
 }

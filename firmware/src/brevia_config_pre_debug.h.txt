@@ -1,0 +1,7 @@
+#ifndef BREVIA_CONFIG_H
+#define BREVIA_CONFIG_H
+/* Build switches.
+ * BREVIA_KALMAN 0: Friday demo build, exactly as before.
+ * BREVIA_KALMAN 1: ISR ring buffer, Q15 Kalman filter, early peak prediction and latency stats. */
+#define BREVIA_KALMAN 1
+#endif
