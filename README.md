@@ -11,10 +11,11 @@ MQ-3 sensor -> ADC -> moving average + Kalman filter -> baseline and peak -> OLE
 - `data/`   raw CSV logs, date and condition in each file name
 - `docs/`   schematic PDF, pin map, test log
 
-## Pin map (confirm against the datasheet)
 
-| Function | PIC pin |
-|---|---|
-| Sensor ADC input AN0 | 2 |
-| I2C1 SCL (RB8) | 17 |
-| I2C1 SDA (RB9) | 18 |
+
+
+
+Credits
+
+Tyler - Case design
+Naima - Art
