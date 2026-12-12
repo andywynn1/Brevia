@@ -28,20 +28,6 @@ PIC24FJ64GA002 breath alcohol detector (UMN EE 2361 final project). MQ-3 sensor 
 3. Clean and Build, then program with the MPLAB Snap.
 4. Unplug the Snap before running from USB.
 
-## Power and UART wiring
-
-A CP2102 USB-serial board powers the device and carries the log.
-
-| CP2102 | Brevia |
-|---|---|
-| 5V | 5 V rail (MQ-3, TFT, LM78L33 input) |
-| GND | ground rail |
-| RXD | PIC pin 15 (RB6, U1TX) |
-| TXD | not connected |
-| 3.3V | not connected (the LM78L33 makes 3.3 V) |
-
-UART runs at 115200 baud, 8N1. TX is driven by an interrupt with a 1 KB buffer and never blocks sampling. If the buffer fills, the line is dropped and counted.
-
 ## Logging a session
 
 ```
