@@ -4,9 +4,10 @@ PIC24FJ64GA002 breath alcohol detector (UMN EE 2361 final project). MQ-3 sensor 
 
 
 
-(assets/photo.png)
+<img width="500" height="500" alt="brevia" src="https://github.com/user-attachments/assets/photo.png" />
 
-(assets/wiring.jpeg)
+<img width="500" height="500" alt="brevia wiring" src="https://github.com/user-attachments/assets/wiring.jpeg" />
+
 
 ## Layout
 
