@@ -1,8 +1,8 @@
 # Brevia
 
-Brevia is a breath alcohol detector built on a PIC24FJ64GA002 for the UMN EE 2361 (Intro to Microcontrollers) final project. An MQ-3 gas sensor feeds the PIC's ADC, the firmware filters the signal and finds the breath peak, and an ILI9341 TFT shows the result as a category. A Q15 Kalman filter predicts the final peak 6 seconds into the read, so the result comes in half the time of a full 12 second read.
+Brevia is a embedded signal processor for alcohol detection built on a PIC24FJ64GA002 for the UMN EE 2361 (Intro to Microcontrollers) final project. An MQ-3 gas sensor feeds the PIC's ADC, the firmware filters the signal and finds the breath peak, and an ILI9341 TFT shows the result as a category. A Q15 Kalman filter predicts the final peak 6 seconds into the read, so the result comes in half the time of a full 12 second read.
 
-Brevia gives a relative estimate. It is not a real BAC measurement and should not be used to decide whether someone can drive.
+Brevia gives a relative estimate. It is not a real BAC measurement and has not be used to decide whether someone can drive.
 
 <p align="center">
   <img src="assets/photo.png" width="500" alt="Finished Brevia build" />
