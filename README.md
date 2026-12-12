@@ -186,4 +186,6 @@ Files ending in `.c.txt` in `firmware/src/` are saved older versions and are not
 
 ## Credits
 
-Tyler: case design. Naima: art.
+Tyler: case design. 
+Naima: art.
+Kendall, Sloane: Beta Testers.
