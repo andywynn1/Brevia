@@ -2,6 +2,12 @@
 
 PIC24FJ64GA002 breath alcohol detector (UMN EE 2361 final project). MQ-3 sensor -> ADC -> moving average + Kalman filter -> baseline and peak -> ILI9341 TFT, buzzer, UART log. Shows a relative level, not a real BAC.
 
+
+
+(assets/photo.png)
+
+(assets/wiring.jpeg)
+
 ## Layout
 
 * `firmware/src/` C and assembly sources for the PIC24
