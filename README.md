@@ -1,15 +1,34 @@
 # Brevia
 
-Brevia is a embedded signal processor for alcohol detection built on a PIC24FJ64GA002 for the UMN EE 2361 (Intro to Microcontrollers) final project. An MQ-3 gas sensor feeds the PIC's ADC, the firmware filters the signal and finds the breath peak, and an ILI9341 TFT shows the result as a category. A Q15 Kalman filter predicts the final peak 6 seconds into the read, so the result comes in half the time of a full 12 second read.
+<div align="center">
+<table>
+  <tr>
+    <td align="center"><img src="assets/team/andrew.jpg" width="200" height="200" alt="Andrew" /><br /><b>Andrew</b><br />Software engineer</td>
+    <td align="center"><img src="assets/team/jack.jpg" width="200" height="200" alt="Jack" /><br /><b>Jack</b><br />Firmware engineer</td>
+    <td align="center"><img src="assets/team/hamud.jpg" width="200" height="200" alt="Hamud" /><br /><b>Hamud</b><br />Hardware engineer</td>
+  </tr>
+</table>
+</div>
 
-Brevia gives a relative estimate. It is not a real BAC measurement and has not be used to decide whether someone can drive.
+<p align="center"><i>World's least accurate breathalyzer</i></p>
+
+Brevia is an embedded signal processor for alcohol detection built on a PIC24FJ64GA002 for the UMN EE 2361 (Intro to Microcontrollers) final project. An MQ-3 gas sensor feeds the PIC's ADC, the firmware filters the signal and finds the breath peak, and an ILI9341 TFT shows the result as a category. A Q15 Kalman filter predicts the final peak 6 seconds into the read, so the result comes in half the time of a full 12 second read.
+
+Brevia gives a relative estimate. It is not a real BAC measurement and has not been used to decide whether someone can drive.
 
 <p align="center">
   <img src="assets/photo.png" width="500" alt="Finished Brevia build" />
 </p>
 
+## Demo
+
 <p align="center">
   <img src="assets/test1.png" width="500" alt="A friend testing Brevia" />
+</p>
+
+<p align="center">
+  <img src="assets/test2.png" width="500" alt="Ben holding Brevia with his 0.15 DRUNK result" /><br />
+  <i>Ben holding his result</i>
 </p>
 
 ## How it works
@@ -20,6 +39,15 @@ Brevia gives a relative estimate. It is not a real BAC measurement and has not b
 4. The baseline is the clean-air level averaged on the READY screen just before you press the button.
 5. At 6 s into the blow, the filter predicts where the sensor will settle. That predicted rise above baseline becomes the result.
 6. The rise is converted to an Rs/R0 ratio, then to an estimated mg/L and a BAC-style number using a provisional calibration table in `breath.c`.
+
+## Calibration
+
+The MQ-3 was calibrated with a squeeze-bottle test. A full 500 mL bottle of warm water got 1/2 tsp of vodka, about 3 cm of that mix was poured into a test bottle laid flat, and the bottle was squeezed at the sensor on the go beep. Plain water and sober breath were the controls. Those readings set the provisional Rs/R0 to mg/L table in `firmware/src/breath.c` and the sober floor. With one known level, the table follows the MQ-3 datasheet slope through that point, so values away from it are rough.
+
+<p align="center">
+  <img src="assets/calibrate.png" width="500" alt="Water bottle calibration test" /><br />
+  <i>Water bottle calibration tests</i>
+</p>
 
 ## States
 
@@ -170,7 +198,7 @@ These come from the `L` and `P` lines in the Dec 11 logs (9 blows across 5 sessi
 | Share of the 10 ms sample period | about 0.24% |
 | Dropped samples | 0 |
 
-Latency is flat because the filter runs at a fixed point in the interrupt and nothing else can preempt it.
+Latency is flat because the filter runs inside the highest-priority interrupt, so screen drawing and logging cannot delay it.
 
 Prediction accuracy is mixed. On small rises the 6 s prediction landed within 1 to 7 counts of the real peak. On one strong blow it was 5 counts under a 92-count rise. On the last session it under-predicted two blows by 28 and 30 counts, because those peaks came at about 10 s, after the 6 s cutoff. Part of the error is sensor drift: the baseline climbed from 76 to 120 counts across three blows in one session, and from 82 to 131 in another, so the sensor had not fully cleared between tests. More tuning of TAU and the cutoff time, and a longer CLEARING wait, should help. Treat the current numbers as early results.
 
@@ -186,6 +214,8 @@ Files ending in `.c.txt` in `firmware/src/` are saved older versions and are not
 
 ## Credits
 
-Tyler: case design. 
-Naima: art.
-Kendall, Sloane: Beta Testers.
+Engineers: Andrew, Jack and Hamud.
+
+Case design: Tyler. Art: Naima.
+
+Beta testers: Kendall, Sloane and Ben.
