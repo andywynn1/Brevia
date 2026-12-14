@@ -23,7 +23,8 @@ Brevia gives a relative estimate. It is not a real BAC measurement and has not b
 ## Demo
 
 <p align="center">
-  <img src="assets/test1.png" width="500" alt="A friend testing Brevia" />
+  <img src="assets/test1.png" width="500" alt="A friend testing Brevia" /><br />
+  <i>Kendall was the first tester</i>
 </p>
 
 <p align="center">
