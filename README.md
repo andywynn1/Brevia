@@ -1,4 +1,4 @@
-# Brevia
+# Brevia - World's least accurate breathalyzer
 
 <div align="center">
 <table>
@@ -10,7 +10,7 @@
 </table>
 </div>
 
-<p align="center"><i>World's least accurate breathalyzer</i></p>
+<p align="center"><i>Brevia r&d team</i></p>
 
 Brevia is an embedded signal processor for alcohol detection built on a PIC24FJ64GA002 for the UMN EE 2361 (Intro to Microcontrollers) final project. An MQ-3 gas sensor feeds the PIC's ADC, the firmware filters the signal and finds the breath peak, and an ILI9341 TFT shows the result as a category. A Q15 Kalman filter predicts the final peak 6 seconds into the read, so the result comes in half the time of a full 12 second read.
 
