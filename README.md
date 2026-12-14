@@ -3,7 +3,7 @@
 <div align="center">
 <table>
   <tr>
-    <td align="center"><img src="assets/team/andrew.jpg" width="200" height="200" alt="Andrew" /><br /><b>Andrew</b><br />Software engineer</td>
+    <td align="center"><img src="assets/team/me.jpg" width="200" height="200" alt="Andrew" /><br /><b>Andrew</b><br />Software engineer</td>
     <td align="center"><img src="assets/team/jack.jpg" width="200" height="200" alt="Jack" /><br /><b>Jack</b><br />Firmware engineer</td>
     <td align="center"><img src="assets/team/hamud.jpg" width="200" height="200" alt="Hamud" /><br /><b>Hamud</b><br />Hardware engineer</td>
   </tr>
