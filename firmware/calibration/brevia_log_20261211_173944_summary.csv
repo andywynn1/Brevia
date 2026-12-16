@@ -1,0 +1,4 @@
+blow,base,pred_peak,pred_rise,pred_bac,real_peak,real_rise,real_bac,t_pk,screen,shown,complete,err,samples,gaps
+1,76,125,49,166,153,77,205,9870,R,166,1,-28,1200,0
+2,117,119,2,0,149,32,132,9960,R,0,1,-30,1200,0
+3,120,120,0,0,124,4,0,9930,R,0,1,-4,1200,0

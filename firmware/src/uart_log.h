@@ -12,5 +12,6 @@
 void     uart_log_init(void);
 uint8_t  uart_log_str(const char *s);   /* 1 if queued, 0 if dropped (buffer full) */
 uint16_t uart_log_dropped(void);        /* lines dropped since boot */
+uint16_t uart_log_room(void);           /* free bytes in the buffer right now */
 
 #endif

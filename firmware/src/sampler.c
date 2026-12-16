@@ -2,6 +2,7 @@
  * With BREVIA_KALMAN, every raw sample is also pushed into a ring buffer with its ISR-entry timestamp. */
 #include <xc.h>
 #include "sampler.h"
+#include "kalman.h"
 
 #define FILT_N 8                /* power of two */
 
@@ -74,13 +75,16 @@ void __attribute__((interrupt, no_auto_psv)) _T3Interrupt(void) {
     flt_last = (uint16_t)(sum / FILT_N);
 #if BREVIA_KALMAN
     {
+        sample_t e;
         uint8_t next = (uint8_t)((q_head + 1) & (SAMPLER_RING - 1));
+        e.raw = r;
+        e.flt = (uint16_t)(sum / FILT_N);
+        e.t_isr = t0;
+        kf_isr_sample(&e);              /* filter + prediction on every sample, here, about 10 us */
         if (next == q_tail) {
-            q_drop++;                   /* full: drop the newest, never block in the ISR */
+            q_drop++;                   /* log queue full: drop this log entry, the filter already has it */
         } else {
-            q[q_head].raw = r;
-            q[q_head].flt = (uint16_t)(sum / FILT_N);
-            q[q_head].t_isr = t0;
+            q[q_head] = e;
             q_head = next;              /* publish after the entry is written; 8-bit store is atomic */
         }
     }
@@ -99,6 +103,17 @@ uint8_t sampler_pop(sample_t *out) {
     q_tail = (uint8_t)((t + 1) & (SAMPLER_RING - 1));
     return 1;
 }
+uint8_t sampler_peek(sample_t *out) {
+    uint8_t t = q_tail;
+    if (t == q_head) return 0;
+    *out = q[t];
+    return 1;
+}
+void sampler_skip(void) {
+    uint8_t t = q_tail;
+    if (t != q_head) q_tail = (uint8_t)((t + 1) & (SAMPLER_RING - 1));
+}
+void sampler_flush(void) { q_tail = q_head; }
 uint16_t sampler_dropped(void) { return q_drop; }
 uint16_t sampler_now(void) { return TMR4; }
 #endif

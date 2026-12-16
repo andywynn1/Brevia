@@ -57,3 +57,4 @@ uint8_t uart_log_str(const char *s) {
 }
 
 uint16_t uart_log_dropped(void) { return tx_drop; }
+uint16_t uart_log_room(void) { return (uint16_t)((tx_tail - tx_head - 1) & (TXQ - 1)); }

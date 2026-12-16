@@ -26,6 +26,7 @@
 #define TFT_CYAN    0x07FF
 
 void tft_init(void);
+void tft_set_idle_hook(void (*fn)(void));   /* called every 256 pixels during long draws (main.c keeps the UART log moving) */
 void tft_fill(uint16_t color);
 void tft_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color);
 /* 5x7 font, upper case, digits and punctuation. scale 1 = 6x8 pixels per character. */

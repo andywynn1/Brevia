@@ -83,6 +83,10 @@ static void tft_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
     TFT_CS = 0;
 }
 
+static void send_config(void);
+static void (*idle_hook)(void);
+void tft_set_idle_hook(void (*fn)(void)) { idle_hook = fn; }
+
 static void px(uint16_t color) {
     spi_tx(color >> 8);
     spi_tx(color & 0xFF);
@@ -114,12 +118,18 @@ void tft_init(void) {
     SPI1STATbits.SPIEN = 1;
 #endif
 
+    DELAY_MS(300);                  /* Dec 11: let the panel's 5 V and its regulator settle after a cold plug-in */
     TFT_RST = 1; DELAY_MS(5);
-    TFT_RST = 0; DELAY_MS(20);
+    TFT_RST = 0; DELAY_MS(50);      /* was 20 */
     TFT_RST = 1; DELAY_MS(150);
 
     tft_cmd(0x01); DELAY_MS(150);   /* software reset */
+    send_config();
+    tft_cmd(0x11); DELAY_MS(150);   /* sleep out */
+    tft_cmd(0x29); DELAY_MS(30);    /* display on */
+}
 
+static void send_config(void) {
     {
         static const uint8_t a_ef[] = {0x03, 0x80, 0x02};
         static const uint8_t a_cf[] = {0x00, 0xC1, 0x30};
@@ -162,9 +172,6 @@ void tft_init(void) {
         tft_cmd_args(0xE0, a_e0, 15);
         tft_cmd_args(0xE1, a_e1, 15);
     }
-
-    tft_cmd(0x11); DELAY_MS(150);   /* sleep out */
-    tft_cmd(0x29); DELAY_MS(30);    /* display on */
 }
 
 void tft_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color) {
@@ -173,7 +180,10 @@ void tft_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color) {
     if (x + w > TFT_WIDTH)  w = TFT_WIDTH - x;
     if (y + h > TFT_HEIGHT) h = TFT_HEIGHT - y;
     tft_window(x, y, x + w - 1, y + h - 1);
-    for (n = (uint32_t)w * h; n > 0; n--) px(color);
+    for (n = (uint32_t)w * h; n > 0; n--) {
+        px(color);
+        if (((uint8_t)n == 0) && idle_hook) idle_hook();   /* no SPI pins touched: safe mid-transfer */
+    }
     TFT_CS = 1;
 }
 
@@ -201,6 +211,7 @@ void tft_text(uint16_t x, uint16_t y, const char *s, uint8_t scale, uint16_t fg,
             }
         }
         TFT_CS = 1;
+        if (idle_hook) idle_hook();
         x += 6 * scale;
     }
 }

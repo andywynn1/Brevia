@@ -19,10 +19,27 @@ def bac(x):
     return f"{int(x) / 1000:.3f}"
 
 n_s = 0
+
+def lines(port):
+    """Yields lines forever. If the CP2102 drops off USB (Errno 6, loose cable or a power dip), waits and reopens it."""
+    while True:
+        try:
+            with serial.Serial(port, 115200, timeout=1) as s:
+                while True:
+                    yield s.readline().decode(errors="replace").strip()
+        except (serial.SerialException, OSError) as e:
+            print(f"\n  USB serial dropped ({e.__class__.__name__}). Reconnecting... check the CP2102 cable")
+            while True:
+                time.sleep(1)
+                found = glob.glob("/dev/cu.usbserial*") + glob.glob("/dev/cu.SLAB*")
+                if port in found or found:
+                    port = port if port in found else found[0]
+                    print(f"  back on {port}")
+                    break
+
 try:
-    with serial.Serial(ports[0], 115200, timeout=1) as s, open(name, "w") as out:
-        while True:
-            line = s.readline().decode(errors="replace").strip()
+    with open(name, "w") as out:
+        for line in lines(ports[0]):
             if not line:
                 continue
             out.write(f"{time.strftime('%H:%M:%S')},{line}\n")

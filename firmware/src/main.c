@@ -10,6 +10,8 @@
  * Dec 11: per-blow UART stream for analysis (Kalman builds). From the go beep, every 10 ms sample is sent as an
  * S line; after 12 s a P line (6 s prediction vs real peak) and an L line (latency stats). UART is interrupt driven
  * and the sample ring is also drained during delay_ms(), so beeps and jingles no longer overflow it.
+ * Dec 11 (2): the Kalman update moved into the Timer3 ISR, so latency no longer includes TFT drawing; the ring is
+ * only a log queue, drained during long draws too and paced by UART room. Before: main_pre_isrkf.c.txt.
  * Screen, LED bar, buzzer and button behavior are unchanged. Version before this: main_pre_uartlog.c.txt.
  * sampler.c, signal.c, uart_log.c and breath.c must be in the MPLAB project. */
 #include <xc.h>
@@ -46,7 +48,7 @@
 
 /* Tunable values. */
 #define CAL_MS           5000   /* stability window; its average becomes the baseline */
-#define STABLE_COUNTS    6      /* warm-up ends when the reading moves no more than this within one window */
+#define STABLE_COUNTS    4      /* sensor is ready when FLT moves no more than this within one 5 s window (was 6) */
 #define REF_PEAK_COUNTS  200    /* rise that scores 100, from the Dec 8 vodka towel tests (straight 75, diluted 48, water 5) */
 #define BAND_YELLOW      30     /* PLACEHOLDER: score at or above this is yellow */
 #define BAND_RED         70     /* PLACEHOLDER: score at or above this is red */
@@ -62,6 +64,14 @@
 #define DRUNK_BAC        80     /* 0.08 %, the US driving limit: at or above shows DRUNK */
 #define BAC_RED          80     /* 0.080 % at or above this is red, once calibrated */
 #define LOG_EVERY_TICKS  2      /* one D line every 100 ms */
+#define WARM_DRIFT       4      /* Dec 11: START is refused if FLT rose more than this in the last 3 s (sensor still heating) */
+#define DEAD_COUNTS      10     /* START is refused below this: a dead or unplugged sensor (bad one read 3) */
+#define PEAK_START_MS    1000   /* Dec 11: peaks in the first 1 s after the go beep do not count (breath during 3-2-1 lifts the start) */
+#define SUSTAIN_TICKS    6      /* a new peak must hold for this many ticks (300 ms): single spikes do not count */
+#define SKIP_HOLD_MS     3000   /* Dec 11: warm-up and CLEARING only skip on a 3 s button hold, taps are ignored */
+#define CLEAR_STABLE_WINS 3     /* CLEARING also ends after this many FLAT windows (range <= FLAT_COUNTS) even if above TARGET */
+#define FLAT_COUNTS      2      /* Dec 11: a slow 0.8/s recovery passed the old test and became a 131 baseline */
+#define WARM_WINS        2      /* warm-up needs this many stable 5 s windows in a row (was 1) */
 
 /* Layout, portrait 240x320. */
 #define BANNER_H   28
@@ -147,6 +157,14 @@ static uint16_t t_pk;           /* ms after the blow beep when the real peak hap
 #endif
 static uint16_t hist[3] = {0xFFFF, 0xFFFF, 0xFFFF};   /* last 3 BAC x1000, newest first; 0xFFFF = none yet */
 static uint16_t last_x;
+static uint16_t drift_q[6];     /* FLT every 500 ms, last 3 s, kept in every state */
+static uint8_t  drift_i;
+static uint16_t sus_q[SUSTAIN_TICKS];
+static uint8_t  sus_i;
+static uint16_t hold_ms;        /* how long the button has been held */
+static uint16_t clr_min, clr_max, clr_n;
+static uint8_t  clr_wins, clr_flat, warm_wins;
+static uint16_t clr_ref, warm_prev_avg;   /* Dec 11: net drift checks, a slow 0.4/s slide passed the per-window test */
 static char logbuf[96];
 
 #if BREVIA_KALMAN
@@ -154,12 +172,13 @@ static char logbuf[96];
  * S,trial,n,raw,flt,kf,pred,lat_us,dt_us   one per 10 ms sample, n = 0 at the go beep, for LOG_SAMPLES samples
  * P,trial,base,pred_peak,pred_rise,pred_bac,real_peak,real_rise,real_bac,t_peak_ms,screen,shown_bac,complete
  * L,trial,n,p50_us,p99_us,max_us,cpu_avg_us10,cpu_max_us10,ring_dropped,uart_dropped
- * real_peak is the highest 8-sample average in the first PEAK_WINDOW_MS. screen: R result, W too weak, X cancelled. */
+ * real_peak: highest 8-sample average held 300 ms, from 1 s to PEAK_WINDOW_MS after the go beep (base if none higher). screen: R result, W too weak, X cancelled. */
 #define LOG_SAMPLES 1200        /* 12 s of S lines, about 3.5 KB/s, a third of what 115200 baud carries */
 static uint8_t  lg_on, lg_done;
-static uint16_t lg_n, lg_trial, lg_base, lg_peak, lg_tpk, lg_prev_t;
+static uint16_t lg_n, lg_trial, lg_base, lg_peak, lg_tpk, lg_prev_t, lg_drop0, lg_udrop0;
 static char     lg_out = 'X';
 static char     slbuf[48];
+static uint16_t lg_sus[30];     /* last 300 ms of FLT: real peak uses the same held-300-ms rule as the screen */
 
 static char *put_u(char *p, uint16_t v) {      /* faster than sprintf, this runs 100 times a second */
     char t[5];
@@ -170,19 +189,27 @@ static char *put_u(char *p, uint16_t v) {      /* faster than sprintf, this runs
     return p;
 }
 
-static void log_sample(const sample_t *s, uint16_t lat_us) {
+static uint8_t log_sample(const sample_t *s) {   /* 1 = used, 0 = UART full, keep it queued */
     char *p = slbuf;
     uint16_t dt;
-    if (!lg_on) return;
+    if (!lg_on) return 1;                      /* not logging: just drop it from the queue */
+    if (uart_log_room() < sizeof(slbuf)) return 0;
     dt = (uint16_t)(lg_n ? (uint16_t)(s->t_isr - lg_prev_t) * 4u : 0);   /* sample period, us: shows the 100 Hz timing holds */
     lg_prev_t = s->t_isr;
-    if (lg_n < PEAK_WINDOW_MS / 10 && s->flt > lg_peak) { lg_peak = s->flt; lg_tpk = (uint16_t)(lg_n * 10u); }
+    lg_sus[lg_n % 30] = s->flt;
+    if (lg_n >= PEAK_START_MS / 10 && lg_n < PEAK_WINDOW_MS / 10) {   /* same rule as the screen: 1 s to 10 s, held 300 ms */
+        uint16_t m = lg_sus[0];
+        uint8_t k;
+        for (k = 1; k < 30; k++) if (lg_sus[k] < m) m = lg_sus[k];
+        if (m > lg_peak) { lg_peak = m; lg_tpk = (uint16_t)(lg_n * 10u); }
+    }
     *p++ = 'S'; *p++ = ',';
     p = put_u(p, lg_trial); p = put_u(p, lg_n); p = put_u(p, s->raw); p = put_u(p, s->flt);
-    p = put_u(p, kf_level()); p = put_u(p, kf_predict_peak()); p = put_u(p, lat_us); p = put_u(p, dt);
+    p = put_u(p, s->lvl); p = put_u(p, s->pred); p = put_u(p, s->lat_us); p = put_u(p, dt);
     p[-1] = '\r'; *p++ = '\n'; *p = 0;
     uart_log_str(slbuf);
     if (++lg_n >= LOG_SAMPLES) { lg_on = 0; lg_done = 1; }
+    return 1;
 }
 
 static void log_finish(uint8_t complete) {
@@ -195,10 +222,79 @@ static void log_finish(uint8_t complete) {
     uart_log_str(logbuf);
     kf_stats(&st);
     sprintf(logbuf, "L,%u,%lu,%u,%u,%u,%u,%u,%u,%u\r\n", lg_trial, st.n, st.lat_p50_us, st.lat_p99_us, st.lat_max_us,
-            st.cpu_avg_us10, st.cpu_max_us10, st.dropped, uart_log_dropped());
+            st.cpu_avg_us10, st.cpu_max_us10, (uint16_t)(st.dropped - lg_drop0), (uint16_t)(uart_log_dropped() - lg_udrop0));
     uart_log_str(logbuf);
 }
 #endif
+
+/* ---- live time-to-ready estimate (warm-up and CLEARING) ----
+ * Dec 11: computed from the data, not a timer. Once a second: 1 s average of FLT, slope smoothed with an EMA.
+ * The MQ-3 settles roughly exponentially, so its slope also decays exponentially:
+ *   stability: tau = 3 s / ln(slope 3 s ago / slope now), time until |slope| < STABLE_COUNTS per 5 s = tau x ln(|slope| / thr)
+ *   CLEARING:  tau = gap / |slope| (gap = FLT - base), time until gap < CLEAR_COUNTS = tau x ln(gap / CLEAR_COUNTS)
+ * Then + 5 s for the stability window itself. The displayed number is smoothed and counts down between updates.
+ * Only a guess: the screen still changes only when the real stability test passes. */
+static float   eta_acc, eta_prev, eta_s, eta_hist[4], eta_shown;
+static uint8_t eta_n, eta_k, eta_secs, eta_bad;
+
+static float ln_f(float x) {                    /* natural log for x >= 1, no libm needed */
+    float r = 0, y, y2;
+    while (x > 2.7182818f) { x /= 2.7182818f; r += 1.0f; }
+    y = (x - 1.0f) / (x + 1.0f); y2 = y * y;
+    return r + 2.0f * y * (1.0f + y2 / 3.0f + y2 * y2 / 5.0f + y2 * y2 * y2 / 7.0f);
+}
+static float abs_f(float x) { return x < 0 ? -x : x; }
+
+static void eta_reset(void) { eta_acc = 0; eta_n = 0; eta_secs = 0; eta_bad = 0; eta_shown = -1; }
+
+/* Call every tick. clearing = 1 adds the back-to-baseline estimate. Updates eta_shown once a second:
+ * -1 = no estimate yet ("--"), else seconds. Returns 1 on the ticks where it changed. */
+static uint8_t eta_tick(uint16_t f, uint8_t clearing, uint16_t win_left_ms) {   /* win_left_ms: rest of the current 5 s window */
+    uint8_t flat = 0;
+    float avg, a, old, t = -1, thr = (float)STABLE_COUNTS / (CAL_MS / 1000.0f);
+    eta_acc += f;
+    if (++eta_n < 1000 / TICK_MS) return 0;
+    avg = eta_acc / eta_n; eta_acc = 0; eta_n = 0;
+    if (eta_secs) eta_s = (eta_secs == 1) ? avg - eta_prev : 0.7f * eta_s + 0.3f * (avg - eta_prev);
+    eta_prev = avg;
+    if (eta_secs < 250) eta_secs++;
+    eta_hist[eta_k] = eta_s; eta_k = (uint8_t)((eta_k + 1) & 3);    /* eta_hist[eta_k] is now the slope 3 s ago */
+    if (eta_secs < 5) return 0;                                      /* not enough data yet */
+    a = abs_f(eta_s); old = eta_hist[eta_k];
+    if (a <= thr) { t = win_left_ms / 1000.0f; flat = 1; }           /* already flat: just the rest of this window */
+    else if (old * eta_s > 0 && abs_f(old) > a * 1.05f) {            /* slope shrinking: exponential settle */
+        float tau = 3.0f / ln_f(abs_f(old) / a);
+        if (tau > 120.0f) tau = 120.0f;
+        t = tau * ln_f(a / thr) + CAL_MS / 1000.0f;
+    }
+    if (clearing) {
+        float gap = avg - (float)base;
+        if (gap > CLEAR_COUNTS) {
+            if (eta_s < -0.05f) {
+                float tg = (gap / -eta_s) * ln_f(gap / CLEAR_COUNTS) + CAL_MS / 1000.0f;
+                if (t < tg) t = tg;
+            } else t = -1;                                           /* not falling toward the baseline */
+        }
+    }
+    if (t > 300.0f) t = -1;
+    if (t < 0) {
+        if (eta_shown > 1.0f) eta_shown -= 1.0f;                     /* brief glitch: keep counting down */
+        if (++eta_bad >= 3) eta_shown = -1;
+    } else {
+        eta_bad = 0;
+        if (flat && !(clearing && avg - (float)base > CLEAR_COUNTS)) eta_shown = t;   /* flat: show the window time as is */
+        else eta_shown = (eta_shown < 0) ? t : 0.6f * (eta_shown - 1.0f) + 0.4f * t;   /* smooth so it does not jump */
+        if (eta_shown < 0) eta_shown = 0;
+    }
+    return 1;
+}
+
+static void eta_text(char *dst) {
+    if (eta_secs < 5)            sprintf(dst, " CHECKING... ");
+    else if (eta_shown < 0)      sprintf(dst, "READY IN ~-- ");
+    else if (eta_shown < 1.0f)   sprintf(dst, "ALMOST READY ");
+    else                         sprintf(dst, "READY IN ~%-3u", (uint16_t)(eta_shown + 0.5f));
+}
 
 static uint16_t banner_bg = TFT_BLUE;
 
@@ -283,6 +379,7 @@ static void draw_strip(uint16_t uptime_s) {
 static void enter_state(uint8_t s) {
     char line[24];
     state = s;
+    tft_rect(0, STRIP_Y, TFT_WIDTH, TFT_HEIGHT - STRIP_Y, TFT_BLACK);  /* repaint the strip area too, so every pixel is redrawn */
     tft_rect(0, BANNER_H, TFT_WIDTH, STRIP_Y - BANNER_H, TFT_BLACK);   /* clear content area only */
     switch (s) {
     case S_WARMUP:
@@ -292,12 +389,14 @@ static void enter_state(uint8_t s) {
         text_c(154, TAG_B, 2, ORANGE, TFT_BLACK);
         text_c(174, TAG_C, 2, ORANGE, TFT_BLACK);
         warm_t = 0;
+        warm_wins = 0;
         cal_sum = 0;
         cal_n = 0;
         cal_min = 0xFFFF;
         cal_max = 0;
-        text_c(270, "PRESS BUTTON TO SKIP", 1, GRAY, TFT_BLACK);
+        text_c(270, "HOLD BUTTON 3 S TO SKIP", 1, GRAY, TFT_BLACK);
         last_shown = 0xFFFF;
+        eta_reset();
         break;
     case S_READY:
         ready_q4 = (uint32_t)flt << 4;
@@ -353,16 +452,20 @@ static void enter_state(uint8_t s) {
         if (lg_on || lg_done) log_finish(lg_done);
         kf_reset(base);
         kf_stats_clear();                                              /* latency stats per blow */
+        sampler_flush();                                               /* log starts with the first post-reset sample */
         pred_done = 0; pred_peak = base; pred_bac = 0; t_pk = 0;
 #endif
-        peak = sampler_filtered();
+        peak = base;                                                   /* was sampler_filtered(): a high start became the peak */
+        for (sus_i = 0; sus_i < SUSTAIN_TICKS; sus_i++) sus_q[sus_i] = base;
+        sus_i = 0;
         dip_min = base;
         blow_t = 0;
         trial++;
         sprintf(logbuf, "B,%u,%u\r\n", trial, base);
         uart_log_str(logbuf);
 #if BREVIA_KALMAN
-        lg_trial = trial; lg_base = base; lg_n = 0; lg_peak = 0; lg_tpk = 0; lg_out = 'X';
+        lg_trial = trial; lg_base = base; lg_n = 0; lg_peak = base; lg_tpk = 0; lg_out = 'X';
+        lg_drop0 = sampler_dropped(); lg_udrop0 = uart_log_dropped();  /* L line reports drops for this blow only */
         lg_on = 1;                                                     /* S lines from here (n = 0 at the go beep) */
 #endif
         trace_x = 0;
@@ -443,9 +546,12 @@ static void enter_state(uint8_t s) {
         text_c(130, "SENSOR", 2, TFT_WHITE, TFT_BLACK);
         sprintf(line, "TARGET %u", base + CLEAR_COUNTS);
         text_c(175, line, 2, GRAY, TFT_BLACK);
-        text_c(270, "PRESS BUTTON TO SKIP", 1, GRAY, TFT_BLACK);
+        text_c(270, "HOLD BUTTON 3 S TO SKIP", 1, GRAY, TFT_BLACK);
         clear_t = 0;
+        clr_min = 0xFFFF; clr_max = 0; clr_n = 0; clr_wins = 0; clr_flat = 0;
         last_shown = 0xFFFF;
+        eta_reset();
+        text_c(230, " CHECKING... ", 2, TFT_WHITE, TFT_BLACK);
         break;
     }
 }
@@ -472,11 +578,14 @@ int main(void) {
     sprintf(logbuf, "K,%u,%u\r\n", kf_q15_us10, kf_float_us10);
     uart_log_str(logbuf);
     kf_set_hook(log_sample);                                           /* S lines come from the sample stream itself */
-    delay_set_hook(kf_service);                                        /* keep draining the ring during beeps and jingles */
+    delay_set_hook(kf_service);                                        /* keep the log moving during beeps and jingles */
+    tft_set_idle_hook(kf_service);                                     /* ... and during long screen draws */
 #endif
     buzzer_set(2000); delay_ms(150); buzzer_set(0);
 
     flt = sampler_filtered();
+    for (drift_i = 0; drift_i < 6; drift_i++) drift_q[drift_i] = 0;   /* 0 = unknown: the first 3 s count as drifting */
+    drift_i = 0;
     signal_init(flt);
     base = signal_baseline();
 
@@ -497,12 +606,14 @@ int main(void) {
         tick++;
 
         start_edge = (button_presses(BTN_START) != ps);
+        if (button_down(BTN_START)) { if (hold_ms < 60000u) hold_ms += TICK_MS; } else hold_ms = 0;
         reset_edge = (button_presses(BTN_RESET) != pr);
         ps = button_presses(BTN_START);
         pr = button_presses(BTN_RESET);
 
         raw = sampler_raw();
         flt = sampler_filtered();
+        if ((tick % 10) == 0) { drift_q[drift_i] = flt; drift_i = (uint8_t)((drift_i + 1) % 6); }   /* drift_q[drift_i] is now 3 s old */
         if ((tick % 5) == 0) draw_strip((uint16_t)(tick / 20));
         if ((tick % LOG_EVERY_TICKS) == 0) {
             sprintf(logbuf, "D,%lu,%u,%u,%u,%u,%u\r\n", tick * TICK_MS, state, raw, flt, base, breath_ratio_x1000(flt, base));
@@ -513,19 +624,11 @@ int main(void) {
         switch (state) {
         case S_WARMUP: {
             /* No fixed timer: ready once FLT moves no more than STABLE_COUNTS within one CAL_MS window.
-             * The estimate assumes the drift shrinks by the same factor each window, as a heating sensor does. */
-            static uint16_t prev_d;
-            static int32_t est_ms;                                     /* -1 = no estimate yet */
-            uint16_t shown;
-            if (warm_t == 0) { prev_d = 0; est_ms = -1; }
+             * READY IN ~X is a live estimate from how fast FLT is settling (eta_tick). */
             if (warm_t < 60000u) warm_t += TICK_MS;
-            if (est_ms > 0) est_ms -= TICK_MS;
-            shown = est_ms < 0 ? 0xFFFE : (uint16_t)((est_ms + 999) / 1000);
-            if (shown != last_shown) {
-                last_shown = shown;
-                if (est_ms < 0)       sprintf(line, " CHECKING... ");
-                else if (shown > 0)   sprintf(line, "READY IN ~%-3u", shown);
-                else                  sprintf(line, "ALMOST READY ");
+            if (eta_tick(flt, 0, (uint16_t)((CAL_MS / TICK_MS - cal_n) * TICK_MS)) || last_shown == 0xFFFF) {
+                last_shown = 0;
+                eta_text(line);
                 text_c(222, line, 2, TFT_WHITE, TFT_BLACK);
             }
             if (warm_t % 3000u == TICK_MS) {                            /* a new quip every 3 s */
@@ -536,40 +639,53 @@ int main(void) {
             cal_n++;
             if (flt < cal_min) cal_min = flt;
             if (flt > cal_max) cal_max = flt;
-            if (cal_n >= CAL_MS / TICK_MS || start_edge) {
+            if (cal_n >= CAL_MS / TICK_MS || hold_ms >= SKIP_HOLD_MS) {
                 uint16_t d = cal_max - cal_min;                         /* how much it moved this window */
-                if (start_edge || d <= STABLE_COUNTS) {
+                uint16_t avg = (uint16_t)(cal_sum / cal_n);
+                uint16_t net = avg > warm_prev_avg ? avg - warm_prev_avg : warm_prev_avg - avg;   /* change since the last window */
+                if (d <= STABLE_COUNTS && (warm_wins == 0 || net <= FLAT_COUNTS)) { if (warm_wins < 255) warm_wins++; } else warm_wins = (d <= STABLE_COUNTS) ? 1 : 0;
+                warm_prev_avg = avg;
+                if (hold_ms >= SKIP_HOLD_MS || warm_wins >= WARM_WINS) {   /* no tap skip: only a 3 s hold */
                     signal_init((uint16_t)(cal_sum / cal_n));          /* fixed until the next calibration */
                     base = signal_baseline();
                     enter_state(S_READY);
                 } else {
-                    if (prev_d > d) {                                   /* shrinking: count windows until it is small enough */
-                        uint32_t dd = d;
-                        uint8_t n = 0;
-                        while (dd > STABLE_COUNTS && n < 60) { dd = dd * d / prev_d; n++; }
-                        est_ms = (int32_t)n * CAL_MS;
-                    } else if (prev_d != 0) {
-                        est_ms = 60000;                                 /* not settling yet: show the long wait */
-                    }
-                    prev_d = d;
                     cal_sum = 0; cal_n = 0; cal_min = 0xFFFF; cal_max = 0;
                 }
             }
             break; }
         case S_READY:
             ready_q4 = ready_q4 - (ready_q4 >> 4) + flt;
-            if (start_edge) enter_state(S_BLOW);
+            if (start_edge) {
+                uint16_t old = drift_q[drift_i];
+                const char *why = 0;
+                if (flt < DEAD_COUNTS)                 why = " SENSOR ERROR: CHECK WIRING ";
+                else if (old == 0 || flt > old + WARM_DRIFT) why = "SENSOR WARMING, WAIT A FEW SEC";
+                if (why) {                                             /* refuse START: a drifting or dead sensor gives false results */
+                    text_c(186, why, 1, ORANGE, TFT_BLACK);
+                    buzzer_set(1000); delay_ms(200); buzzer_set(0);
+                } else {
+                    enter_state(S_BLOW);
+                }
+            }
             else if (reset_edge) enter_state(S_WARMUP);                /* recalibrate */
             break;
         case S_BLOW: {
             uint16_t a, sc, h, w, rise;
             blow_t += TICK_MS;
             if (flt < dip_min) dip_min = flt;
-            if (flt > peak && blow_t <= PEAK_WINDOW_MS) {
+            {   /* sustained level: the lowest FLT of the last 300 ms */
+                uint8_t k;
+                uint16_t sus;
+                sus_q[sus_i] = flt; sus_i = (uint8_t)((sus_i + 1) % SUSTAIN_TICKS);
+                sus = sus_q[0];
+                for (k = 1; k < SUSTAIN_TICKS; k++) if (sus_q[k] < sus) sus = sus_q[k];
+            if (sus > peak && blow_t >= PEAK_START_MS && blow_t <= PEAK_WINDOW_MS) {
 #if BREVIA_KALMAN
                 t_pk = blow_t;
 #endif
-                peak = flt; if (signal_above(peak, base) >= 2) pk_x = 0xFFFE; }   /* new peak: move marker below */
+                peak = sus; if (signal_above(peak, base) >= 2) pk_x = 0xFFFE; }   /* new peak: move marker below */
+            }
             a = signal_above(flt, base);
             sc = (blow_t < 5000u) ? (uint16_t)(5 - blow_t / 1000u) : 0;   /* seconds of blowing left */
             if (sc != last_shown) {
@@ -664,12 +780,24 @@ int main(void) {
             break;
         case S_CLEAR:
             if (flt <= base + CLEAR_COUNTS) clear_t += TICK_MS; else clear_t = 0;
+            /* Same test as warm-up: ready once FLT moves no more than STABLE_COUNTS in a 5 s window, and is back near
+             * the old baseline. If it settles flat above TARGET for CLEAR_STABLE_WINS windows, that is the new clean air. */
+            if (eta_tick(flt, 1, (uint16_t)((CAL_MS / TICK_MS - clr_n) * TICK_MS))) { eta_text(line); text_c(230, line, 2, TFT_WHITE, TFT_BLACK); }
+            if (flt < clr_min) clr_min = flt;
+            if (flt > clr_max) clr_max = flt;
+            if (++clr_n >= CAL_MS / TICK_MS) {
+                if (clr_max - clr_min <= STABLE_COUNTS) { if (clr_wins < 255) clr_wins++; } else clr_wins = 0;
+                if (clr_max - clr_min <= FLAT_COUNTS)   { if (clr_flat == 0) clr_ref = flt; if (clr_flat < 255) clr_flat++; } else clr_flat = 0;
+                if (clr_flat && (flt > clr_ref + FLAT_COUNTS || flt + FLAT_COUNTS < clr_ref)) { clr_flat = 1; clr_ref = flt; }   /* still sliding: restart */
+                clr_min = 0xFFFF; clr_max = 0; clr_n = 0;
+            }
             if (flt != last_shown) {
                 last_shown = flt;
                 sprintf(line, " NOW %-4u ", flt);
                 text_c(200, line, 2, TFT_WHITE, TFT_BLACK);
             }
-            if (start_edge || reset_edge || clear_t >= CLEAR_HOLD_MS) enter_state(S_READY);   /* one button: Start skips the wait */
+            if (hold_ms >= SKIP_HOLD_MS ||
+                (clr_wins >= 1 && flt <= base + CLEAR_COUNTS) || clr_flat >= CLEAR_STABLE_WINS) enter_state(S_READY);
             break;
         }
         if (state != before) last = buttons_ms();   /* screen redraws are slow: do not replay missed ticks */

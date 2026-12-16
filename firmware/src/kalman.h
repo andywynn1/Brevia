@@ -11,13 +11,14 @@
  * estimated about 6 s after the blow starts instead of waiting up to 20 s for the real peak. */
 
 void     kf_reset(uint16_t counts);       /* start at this level, rate 0 */
-void     kf_service(void);                /* call often from the main loop: drains the ISR ring, updates the filter */
+void     kf_isr_sample(sample_t *e);      /* Timer3 ISR only: filter update, fills e->lvl, e->pred, e->lat_us */
+void     kf_service(void);                /* call often from the main loop: hands queued samples to the hook (logging) */
 uint16_t kf_level(void);                  /* filtered level, counts */
 int16_t  kf_rate_x10(void);               /* rise rate, counts per second x 10 */
 uint16_t kf_predict_peak(void);           /* level + rate x TAU: where a first-order sensor will settle, counts */
 
-/* Latency: Timer4 time at ISR entry to the end of the filter update for that sample.
- * Compute: the filter update alone. Stats are kept on chip, ready to send over UART later. */
+/* Latency: Timer4 time at ISR entry to the end of the filter update for that sample (ADC conversion + filter + prediction).
+ * Compute: the filter update and prediction alone. Stats are kept on chip, ready to send over UART later. */
 typedef struct {
     uint32_t n;            /* samples processed */
     uint16_t lat_p50_us, lat_p99_us, lat_max_us;
@@ -26,9 +27,9 @@ typedef struct {
 } kf_stats_t;
 void kf_stats(kf_stats_t *out);
 
-/* Called by kf_service() once per sample, right after the filter update and the latency measurement,
- * so whatever the hook does (UART logging) is not counted in that sample's latency. */
-typedef void (*kf_hook_t)(const sample_t *s, uint16_t lat_us);
+/* Called by kf_service() for each queued sample, oldest first. Return 1 when the sample was used,
+ * 0 to leave it queued and stop for now (UART buffer full). Runs in the main loop, not the ISR. */
+typedef uint8_t (*kf_hook_t)(const sample_t *s);
 void kf_set_hook(kf_hook_t fn);
 void kf_stats_clear(void);
 

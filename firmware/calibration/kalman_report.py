@@ -20,7 +20,12 @@ def pct(v, p):
 
 def run(path, rows):
     S = defaultdict(list); P = {}; L = {}; K = None
+    sess = -1
     for f in rows:
+        if f and f[0].startswith("# BREVIA LOG"):
+            sess += 1                                          # board rebooted (power or USB drop): trial numbers restart
+        if f and f[0] in ("S", "P", "L") and len(f) > 1 and sess > 0:
+            f = [f[0], str(sess * 100 + int(f[1]) if f[1].isdigit() else f[1])] + f[2:]   # 2nd boot: blow 1 -> 101
         try:
             if f[0] == "S" and len(f) >= 9:
                 S[int(f[1])].append([int(x) for x in f[2:9]])   # n raw flt kf pred lat dt
@@ -34,6 +39,21 @@ def run(path, rows):
                 K = (int(f[1]) / 10, int(f[2]) / 10)
         except ValueError:
             continue                                           # a line garbled on the wire
+    # Real peak, recomputed from the samples with the firmware's rule (Dec 11): highest 8-sample average held for
+    # 300 ms, counted from 1 s to 10 s after the go beep, never below base. Older logs used the plain max from 0 s.
+    for t, p in P.items():
+        fl = {r[0]: r[2] for r in S.get(t, [])}
+        if len(fl) < 1000: continue
+        pk, tpk = p["base"], 0
+        for n in range(100, 1000):
+            w = [fl[i] for i in range(n - 29, n + 1) if i in fl]
+            if len(w) == 30 and min(w) > pk: pk, tpk = min(w), n * 10
+        if pk != p["real_peak"]:
+            p["real_peak"], p["t_pk"] = pk, tpk
+            p["real_rise"] = pk - p["base"]
+            if p["real_rise"] < 5: p["real_bac"] = 0          # below MIN_RISE the firmware calls it 0
+        else:
+            p["t_pk"] = tpk
     trials = sorted(set(S) | set(P))
     if not trials:
         sys.exit("No blows in this log.")
@@ -49,8 +69,9 @@ def run(path, rows):
         gaps = (max(ns) + 1 - len(set(ns))) if ns else 0
         if p:
             err = p["pred_rise"] - p["real_rise"]
+            tp = ("%5.2fs" % (p["t_pk"] / 1000)) if p["real_rise"] > 0 else "-"
             print(f"{t:>4} {p['base']:>5} {p['pred_rise']:>9} {p['real_rise']:>9} {err:>+5} {p['pred_bac']/1000:>8.3f} "
-                  f"{p['real_bac']/1000:>8.3f} {p['t_pk']/1000:>5.2f}s {p['screen']:>6} {len(s):>7} {gaps:>4}")
+                  f"{p['real_bac']/1000:>8.3f} {tp:>6} {p['screen']:>6} {len(s):>7} {gaps:>4}")
             out.append(dict(blow=t, **p, err=err, samples=len(s), gaps=gaps))
         else:
             print(f"{t:>4}  (no P line: log stopped before 12 s)  samples {len(s)}")
@@ -60,7 +81,7 @@ def run(path, rows):
         errs = [abs(o["err"]) for o in done]
         berr = [abs(o["pred_bac"] - o["real_bac"]) / 1000 for o in done]
         alc = [o for o in done if o["real_rise"] >= 5]
-        tpk = [o["t_pk"] / 1000 for o in done]
+        tpk = [o["t_pk"] / 1000 for o in done if o["real_rise"] > 0] or [0.0]
         print(f"\nPREDICTION ({len(done)} complete blows)")
         print(f"  rise error: mean |err| {sum(errs)/len(errs):.1f} counts, max {max(errs)}")
         print(f"  BAC error:  mean |err| {sum(berr)/len(berr):.3f}, max {max(berr):.3f}")
@@ -75,7 +96,7 @@ def run(path, rows):
     # ---- latency ----
     lat = [r[5] for t in trials for r in S.get(t, [])]
     dts = [r[6] for t in trials for r in S.get(t, []) if r[0] > 0 and r[6] > 0]
-    print(f"\nLATENCY, Timer3 ISR entry to Kalman update done ({len(lat)} samples, 4 us resolution)")
+    print(f"\nLATENCY, Timer3 ISR entry to Kalman update done (ADC + filter + prediction, inside the ISR) ({len(lat)} samples, 4 us resolution)")
     if lat:
         print(f"  p50 {pct(lat,50)} us   p99 {pct(lat,99)} us   max {max(lat)} us   mean {sum(lat)/len(lat):.0f} us")
     if dts:
