@@ -260,7 +260,9 @@ int main(void) {
 
 ## 6. Advanced usage example
 
-A full breath test: warm up, learn the baseline, wait for a press, run the Kalman filter during the blow, predict the peak at 6 s, convert to BAC, show it, beep, and log over UART.
+A full breath test that calls every public function in the library: a power-on self test of the sampler ring and filter speed, warm-up, baseline, a button press to start, the Kalman filter during the blow with a live bar, the peak predicted at 6 s, conversion to BAC, the result on screen with a beep, and a UART log.
+
+`kf_isr_sample()` is the one function the example does not call by name. The sampler's Timer3 interrupt calls it for every sample, so it runs in every Kalman build, this one included.
 
 ```c
 #include <xc.h>
@@ -276,6 +278,35 @@ A full breath test: warm up, learn the baseline, wait for a press, run the Kalma
 #include "buzzer.h"
 
 static char buf[64];
+
+/* Power-on self test: sampler ring, Timer4 timestamps, raw reading, filter speed. */
+static void selftest(void) {
+    sample_t s;
+    uint16_t t0, q15_us10, float_us10;
+    uint8_t got;
+
+    delay_set_hook(NULL);           /* nothing else may drain the ring during the test */
+    sampler_flush();                /* start from an empty ring */
+    t0 = sampler_now();
+    delay_ms(100);                  /* about 10 samples arrive at 100 Hz */
+    got = sampler_peek(&s);         /* look at the oldest sample without removing it */
+    sprintf(buf, "RING %s  %u MS", got ? "OK" : "EMPTY",
+            (uint16_t)(sampler_now() - t0) / 250u);   /* 4 us ticks -> ms */
+    tft_text(10, 10, buf, 1, TFT_WHITE, TFT_BLACK);
+    if (got) sampler_skip();        /* remove the sample we peeked at */
+    while (sampler_pop(&s)) { }     /* drain the rest */
+
+    sprintf(buf, "RAW %u = %u MV  LOST %u", sampler_raw(),
+            sampler_mv(sampler_raw()), sampler_dropped());
+    tft_text(10, 20, buf, 1, TFT_WHITE, TFT_BLACK);
+
+    kf_bench(&q15_us10, &float_us10);   /* Q15 update vs float, tenths of a us */
+    sprintf(buf, "KF Q15 %u.%u US  FLOAT %u.%u US", q15_us10 / 10, q15_us10 % 10,
+            float_us10 / 10, float_us10 % 10);
+    tft_text(10, 30, buf, 1, TFT_WHITE, TFT_BLACK);
+    delay_set_hook(kf_service);     /* back to normal: logging runs during delays */
+    delay_ms(2000);                 /* time to read the results */
+}
 
 static char sbuf[40];
 static uint8_t log_sample(const sample_t *s) {   /* one CSV line per 10 ms sample */
@@ -298,6 +329,8 @@ int main(void) {
     tft_fill(TFT_BLACK);
     delay_set_hook(kf_service);     /* keep logging during delay_ms() */
     kf_set_hook(log_sample);
+    tft_set_idle_hook(kf_service);  /* keep logging during long screen draws */
+    selftest();
 
     /* Warm-up: wait until the filtered reading moves 6 counts or less in a 5 s window. */
     tft_text(10, 150, "WARMING UP", 2, TFT_YELLOW, TFT_BLACK);
@@ -333,23 +366,36 @@ int main(void) {
         peak = base;
         t0 = buttons_ms();
         while ((uint16_t)(buttons_ms() - t0) < 6000) {
+            uint16_t lvl, score;
             kf_service();
-            if (kf_level() > peak) peak = kf_level();
+            lvl = kf_level();
+            if (lvl > peak) peak = lvl;
+            /* Live bar: rise above baseline scored 0-100, where 300 counts = 100. */
+            score = signal_score(lvl, base, 300);
+            tft_rect(20, 200, 2 * score, 20, TFT_CYAN);
+            tft_rect(20 + 2 * score, 200, 200 - 2 * score, 20, TFT_BLACK);
+            sprintf(buf, "RISE %4u  RATE %5d", signal_above(lvl, base), kf_rate_x10());
+            tft_text(20, 230, buf, 1, TFT_WHITE, TFT_BLACK);
+            if (button_down(BTN_RESET)) break;   /* hold RESET to end the blow early */
         }
         if (kf_predict_peak() > peak) peak = kf_predict_peak();
 
         /* RESULT: counts -> Rs/R0 -> mg/L -> BAC. */
         ratio = breath_ratio_x1000(peak, base);
         bac   = breath_bac_x1000(breath_mgl_x1000(ratio));
-        sprintf(buf, "BAC %u.%03u", bac / 1000, bac % 1000);
+        if (breath_calibrated())
+            sprintf(buf, "BAC %u.%03u", bac / 1000, bac % 1000);
+        else                                    /* no calibration table: show the ratio */
+            sprintf(buf, "RS/R0 %u.%03u", ratio / 1000, ratio % 1000);
         tft_fill(bac >= 80 ? TFT_RED : TFT_GREEN);
         tft_text(10, 150, buf, 3, TFT_BLACK, bac >= 80 ? TFT_RED : TFT_GREEN);
         buzzer_set(bac >= 80 ? 800 : 2600); delay_ms(400); buzzer_set(0);
 
         /* Log the blow summary and latency stats. */
         kf_stats(&st);
-        sprintf(buf, "P,%u,%u,%u\r\nL,%u,%u,%u,%u\r\n", base, peak, bac,
-                st.lat_p50_us, st.lat_p99_us, st.lat_max_us, st.dropped);
+        sprintf(buf, "P,%u,%u,%u\r\nL,%u,%u,%u,%u,%u\r\n", base, peak, bac,
+                st.lat_p50_us, st.lat_p99_us, st.lat_max_us, st.dropped,
+                uart_log_dropped());
         uart_log_str(buf);
 
         presses = button_presses(BTN_START);

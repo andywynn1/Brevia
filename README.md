@@ -12,6 +12,8 @@
 
 <p align="center"><i>Brevia r&d team</i></p>
 
+<p align="center"><b>EE 2361 documentation:</b> see the <a href="docs/">docs</a> folder for the library documentation (<a href="docs/Brevia_Library_Documentation.pdf">PDF</a>, <a href="docs/LIBRARY.md">Markdown</a>) and the <a href="docs/Final%20Project%20Presentation.pdf">final presentation slides</a>.</p>
+
 Brevia is an embedded signal processor for alcohol detection built on a PIC24FJ64GA002 for the UMN EE 2361 (Intro to Microcontrollers) final project. An MQ-3 gas sensor feeds the PIC's ADC, the firmware filters the signal and finds the breath peak, and an ILI9341 TFT shows the result as a category. A Q15 Kalman filter predicts the final peak 6 seconds into the read, so the result comes in half the time of a full 12 second read.
 
 Brevia gives a relative estimate. It is not a real BAC measurement and has not been used to decide whether someone can drive.
@@ -209,7 +211,7 @@ Prediction accuracy is mixed. On small rises the 6 s prediction landed within 1 
 * `firmware/Brevia.X/`: MPLAB X project
 * `firmware/calibration/`: serial logger, analysis scripts and calibration data
 * `assets/`: photos for this README
-* `docs/`: bring-up and display notes
+* `docs/`: EE 2361 library documentation, final presentation slides, bring-up and display notes
 
 Files ending in `.c.txt` in `firmware/src/` are saved older versions and are not built.
 
